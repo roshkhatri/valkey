@@ -122,3 +122,46 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $he
         assert_equal [getInfoProperty [r info ext_storage] ext_storage_engine] hellostorage
     }
 }
+
+# Invariant under test: a failed delete still removes the expired key, so a
+# command on it gets a reply, and the record left on flash is counted.
+start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule "$hellostorage faildeletes" ext-storage-enabled yes ext-storage-engine hellostorage]] {
+    proc ext_info {field} {
+        return [getInfoProperty [r info ext_storage] ext_storage_$field]
+    }
+
+    test {a failed delete of an expired key on flash still removes the key} {
+        r debug set-active-expire 0
+        r set k [string repeat x 1000] PX 300
+        r debug ext-storage spill k
+        wait_for_flash k
+        after 350
+        set rd [valkey_deferring_client]
+        $rd get k
+        wait_for_condition 100 50 {
+            [r dbsize] == 0
+        } else {
+            puts [r info ext_storage]
+            fail "the command on the key didn't finish"
+        }
+        assert_equal {} [$rd read]
+        $rd close
+        assert_equal 1 [ext_info total_num_delete_errors]
+        assert_equal 1 [ext_info total_num_records_orphaned]
+        assert_equal 1 [ext_info total_num_keys_expired_on_storage]
+        assert_equal 0 [ext_info num_items_deleting_from_storage]
+
+        # Active expiry removes the key the same way.
+        r debug set-active-expire 1
+        r set k2 [string repeat x 1000] PX 1000
+        r debug ext-storage spill k2
+        wait_for_flash k2
+        wait_for_condition 100 50 {
+            [r dbsize] == 0
+        } else {
+            puts [r info ext_storage]
+            fail "active expiry didn't remove the key"
+        }
+        assert_equal 2 [ext_info total_num_records_orphaned]
+    } {} {needs:debug}
+}

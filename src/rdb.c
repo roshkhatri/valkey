@@ -1366,7 +1366,8 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
         savelru = !savelfu;
     }
 
-    /* TODO(#64): a value that isn't only in memory can't be saved yet. */
+    /* TODO(#64): a value that isn't only in memory can't be saved yet. A key
+     * pending deletion is logically gone and should be skipped. */
     serverAssert(extStorageIsMemoryOnly(val));
 
     /* Save the expire time */

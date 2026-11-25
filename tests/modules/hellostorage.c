@@ -135,6 +135,10 @@ static struct {
 static pthread_mutex_t hello_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Signals the worker that a request arrived or that it must stop. */
 static pthread_cond_t hello_wake = PTHREAD_COND_INITIALIZER;
+/* Set by the module argument faildeletes. Every delete then fails with an IO
+ * error, so a test can check that the valkey server retries. Set before the
+ * worker starts. */
+static int hello_fail_deletes = 0;
 
 /* FNV-1a hash. */
 static size_t helloHash(const char *p, size_t len) {
@@ -248,6 +252,7 @@ static storageStatus helloGet(uint32_t db_id, const char *key, size_t key_len, v
 
 static storageStatus helloDel(uint32_t db_id, const char *key, size_t key_len) {
     if (db_id >= hello.num_databases) return STORAGE_ERR_REJECTED;
+    if (hello_fail_deletes) return STORAGE_ERR_IO;
 
     /* A delete succeeds whether or not a record existed. */
     helloRecord **slot = helloFindSlot(db_id, key, key_len);
@@ -500,6 +505,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
      * can check that the valkey server drops it. */
     if (argc == 1 && !strcasecmp(ValkeyModule_StringPtrLen(argv[0], NULL), "noload")) {
         return VALKEYMODULE_ERR;
+    }
+    if (argc == 1 && !strcasecmp(ValkeyModule_StringPtrLen(argv[0], NULL), "faildeletes")) {
+        hello_fail_deletes = 1;
     }
     return VALKEYMODULE_OK;
 }
