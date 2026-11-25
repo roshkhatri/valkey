@@ -147,7 +147,6 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule "$h
         assert_equal {} [$rd read]
         $rd close
         assert_equal 1 [ext_info total_num_delete_errors]
-        assert_equal 1 [ext_info total_num_records_orphaned]
         assert_equal 1 [ext_info total_num_keys_expired_on_storage]
         assert_equal 0 [ext_info num_items_deleting_from_storage]
 
@@ -162,6 +161,6 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule "$h
             puts [r info ext_storage]
             fail "active expiry didn't remove the key"
         }
-        assert_equal 2 [ext_info total_num_records_orphaned]
+        assert_equal 2 [ext_info total_num_delete_errors]
     } {} {needs:debug}
 }

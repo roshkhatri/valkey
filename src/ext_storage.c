@@ -58,12 +58,11 @@ typedef struct extStorageStats {
     uint64_t total_num_items_fetched;
     /* Deletes that completed successfully. */
     uint64_t total_num_items_deleted;
-    /* Deletes that completed with an error. */
+    /* Deletes that completed with an error. The key is still removed, so its
+     * record may stay on flash. */
     uint64_t total_num_delete_errors;
     /* Deletes the storage engine refused for a reason other than a full queue. */
     uint64_t total_num_deletes_refused;
-    /* Expired keys removed after a failed delete, so their flash record may remain. */
-    uint64_t total_num_records_orphaned;
     /* Deletes the storage engine accepted whose completion is not handled yet. */
     uint64_t num_items_deleting;
     /* Expired keys on flash deleted without a fetch. */
@@ -431,8 +430,14 @@ static void handleGetCompletion(const storageCompletion *completion);
 static void retryDeferredFetches(void);
 static void dropDeferredFetch(listNode *ln);
 static mstime_t oldestDeferredFetchMs(void);
-storageState getStorageState(const robj *o);
-void setStorageState(robj *o, storageState state);
+
+storageState getStorageState(const robj *o) {
+    return (storageState)o->storage_state;
+}
+
+void setStorageState(robj *o, storageState state) {
+    o->storage_state = state;
+}
 
 /* Removes an expired key once its delete finished, then wakes the clients
  * blocked on its name, whether or not the key is still in its db. Returns
@@ -484,9 +489,7 @@ static void finishDeferredDeletes(bool force) {
 /* Handles a finished delete. The key leaves the keyspace as an expired key
  * even when the delete failed, since it is logically gone. Its record then
  * stays on flash until the storage engine evicts it or a put of the same key
- * replaces it.
- * TODO(#48): behaviour specific to DEL and UNLINK, for example keeping the
- * entry for a command that runs again. */
+ * replaces it. */
 static void handleDeleteCompletion(const storageCompletion *completion) {
     deleteRequest *req = (deleteRequest *)completion->request;
     serverAssert(req != NULL);
@@ -496,7 +499,6 @@ static void handleDeleteCompletion(const storageCompletion *completion) {
         ext_storage.stats.total_num_items_deleted++;
     } else {
         ext_storage.stats.total_num_delete_errors++;
-        ext_storage.stats.total_num_records_orphaned++;
     }
     if (!finishPendingDeletion(req, false)) listAddNodeTail(ext_storage.deferred_deletes, req);
 }
@@ -716,7 +718,6 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_num_items_deleting_from_storage:%llu\r\n"
                         "ext_storage_total_num_delete_errors:%llu\r\n"
                         "ext_storage_total_num_deletes_refused:%llu\r\n"
-                        "ext_storage_total_num_records_orphaned:%llu\r\n"
                         "ext_storage_num_keys_deletion_deferred:%lu\r\n"
                         "ext_storage_total_num_keys_expired_on_storage:%llu\r\n"
                         "ext_storage_total_num_expiry_skipped_in_transit:%llu\r\n"
@@ -743,7 +744,6 @@ sds extStorageInfoString(sds info) {
                         (unsigned long long)st->num_items_deleting,
                         (unsigned long long)st->total_num_delete_errors,
                         (unsigned long long)st->total_num_deletes_refused,
-                        (unsigned long long)st->total_num_records_orphaned,
                         listLength(ext_storage.deferred_deletes),
                         (unsigned long long)st->total_num_keys_expired_on_storage,
                         (unsigned long long)st->total_num_expiry_skipped_in_transit,
@@ -843,14 +843,6 @@ sds extStorageEngineInfoString(sds info) {
     /* A dict the storage engine left open still ends its line. */
     extStorageInfoEndDict(&ctx);
     return ctx.info;
-}
-
-storageState getStorageState(const robj *o) {
-    return (storageState)o->storage_state;
-}
-
-void setStorageState(robj *o, storageState state) {
-    o->storage_state = state;
 }
 
 /* True when the value of 'o' may be moved to the storage engine. The value
@@ -1195,7 +1187,7 @@ static void submitDelete(serverDb *db, robj *entry) {
  * block, and flush and SWAPDB wait for the delete, so on those paths the
  * delete never meets a newer put of the same key.
  * TODO(#45): a write in MULTI or a script to a key it doesn't declare can
- * remove or recreate a key pending deletion. */
+ * remove or recreate a key pending deletion, and DEL replies 1. */
 bool extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
     if (!ext_storage.open) return true;
     if (entry == NULL) entry = dbFind(db, objectGetVal(key));

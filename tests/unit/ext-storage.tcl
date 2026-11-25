@@ -927,6 +927,7 @@ if {$tiering_built} {
                 assert_equal 1 [storage_info num_items_deleting_from_storage]
                 assert_equal 1 [r dbsize]
                 r debug ext-storage pause-background 0
+                wait_for_blocked_clients_count 0
                 assert_equal OK [$rd read]
                 assert_equal -1 [r ttl k]
                 # The new value goes to flash and reads back.
@@ -969,6 +970,7 @@ if {$tiering_built} {
             wait_for_blocked_clients_count 1
             after 350
             r debug ext-storage pause-background 0
+            wait_for_blocked_clients_count 0
             assert_equal {} [$rd read]
             assert_equal 0 [r dbsize]
             $rd close
@@ -1040,6 +1042,7 @@ if {$tiering_built} {
             wait_for_blocked_clients_count 1
             assert_equal 1 [storage_info num_items_deleting_from_storage]
             assert_equal OK [r swapdb 9 10]
+            wait_for_blocked_clients_count 0
             assert_equal {} [$rd read]
             assert_equal 0 [storage_info num_items_deleting_from_storage]
             assert_equal 0 [r dbsize]
@@ -1068,9 +1071,29 @@ if {$tiering_built} {
             $rd get k
             wait_for_blocked_clients_count 1
             assert_equal OK [r flushall]
+            wait_for_blocked_clients_count 0
             assert_equal {} [$rd read]
             assert_equal 0 [storage_info num_items_deleting_from_storage]
             assert_equal 0 [r dbsize]
+            $rd close
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
+        test "A client blocked on a key pending deletion wakes when a script deletes the key ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            r set k [string repeat x 1000] PX 200
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            after 250
+            r debug ext-storage pause-background 1
+            set rd [valkey_deferring_client]
+            $rd get k
+            wait_for_blocked_clients_count 1
+            r eval {return redis.call('del','k')} 0
+            r debug ext-storage pause-background 0
+            wait_for_blocked_clients_count 0
+            assert_equal {} [$rd read]
             $rd close
             r debug set-active-expire 1
         } {OK} {needs:debug}
@@ -1087,7 +1110,7 @@ if {$tiering_built} {
             r debug ext-storage pause-foreground 1
             assert_equal {0 {}} [r scan 0]
             assert_equal 1 [storage_info num_items_deleting_from_storage]
-            r client pause 100000 write
+            r client pause 10000 write
             r debug ext-storage pause-foreground 0
             wait_for_condition 100 50 {
                 [storage_info num_keys_deletion_deferred] == 1

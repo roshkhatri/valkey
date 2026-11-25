@@ -136,8 +136,8 @@ static pthread_mutex_t hello_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Signals the worker that a request arrived or that it must stop. */
 static pthread_cond_t hello_wake = PTHREAD_COND_INITIALIZER;
 /* Set by the module argument faildeletes. Every delete then fails with an IO
- * error, so a test can check that the valkey server retries. Set before the
- * worker starts. */
+ * error, so a test can check that an expired key is still removed. Set before
+ * the worker starts. */
 static int hello_fail_deletes = 0;
 
 /* FNV-1a hash. */
