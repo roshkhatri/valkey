@@ -164,3 +164,24 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule "$h
         assert_equal 2 [ext_info total_num_delete_errors]
     } {} {needs:debug}
 }
+
+# Invariant under test: a module subscribed to key events gets the unlink event
+# for an expired key in memory, and none for an expired key on flash, whose
+# value isn't in memory.
+start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $hooks ext-storage-enabled yes ext-storage-engine mock]] {
+    test {a key on flash expires with a key event module loaded} {
+        r set k [string repeat x 1000] PX 1000
+        r set mem [string repeat x 1000] PX 1000
+        r debug ext-storage spill k
+        wait_for_flash k
+        wait_for_condition 100 50 {
+            [r dbsize] == 0
+        } else {
+            puts [r info ext_storage]
+            fail "the keys didn't expire"
+        }
+        assert_equal 1 [getInfoProperty [r info ext_storage] ext_storage_total_num_keys_expired_on_storage]
+        assert_equal 1 [r hooks.event_count key-info-mem]
+        assert_equal 0 [r hooks.event_count key-info-k]
+    } {} {needs:debug}
+}

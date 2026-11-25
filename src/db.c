@@ -508,8 +508,8 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
          * need to incr to retain val */
         incrRefCount(val);
         /* Tells the module that the key has been unlinked from the database.
-         * TODO(#81): the value of a key on flash is NULL here. */
-        moduleNotifyKeyUnlink(key, val, db->id, flags);
+         * TODO(#81): modules miss the unlink event for keys on flash. */
+        if (extStorageIsMemoryOnly(val)) moduleNotifyKeyUnlink(key, val, db->id, flags);
         /* We want to try to unblock any module clients or clients using a blocking XREADGROUP */
         signalDeletedKeyAsReady(db, key, val->type);
         /* Match the incrRefCount above. */
@@ -2237,7 +2237,7 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
         return KEY_EXPIRED;
 
     /* A key on flash leaves once its record is deleted from the storage engine. */
-    if (!extStorageTryExpire(db, key, val)) return KEY_EXPIRED;
+    if (extStorageTryExpire(db, key, val) != EXT_STORAGE_EXPIRE_NOW) return KEY_EXPIRED;
 
     /* The key needs to be converted from static to heap before deleted */
     int static_key = key->refcount == OBJ_STATIC_REFCOUNT;

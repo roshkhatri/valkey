@@ -910,6 +910,37 @@ if {$tiering_built} {
             assert_equal $val [r get live]
         } {} {needs:debug}
 
+        test "Active expiry keeps going through many cold expired keys on flash ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            set val [string repeat x 1000]
+            # One deadline for every key, far enough out to spill them all first.
+            set deadline [expr {[clock milliseconds] + 5000}]
+            set keys {}
+            for {set i 0} {$i < 3000} {incr i} {
+                r set cold:$i $val PXAT $deadline
+                lappend keys cold:$i
+            }
+            set before [spilled_keys]
+            for {set i 0} {$i < 3000} {incr i 250} {
+                assert_equal OK [r debug ext-storage spill {*}[lrange $keys $i [expr {$i + 249}]]]
+                wait_for_no_spills
+            }
+            assert_equal 3000 [expr {[spilled_keys] - $before}]
+            assert_morethan $deadline [clock milliseconds]
+            after [expr {$deadline - [clock milliseconds] + 100}]
+            set fetched [storage_info total_num_items_fetched_from_storage]
+            set start [clock milliseconds]
+            r debug set-active-expire 1
+            # At about 20 keys per cycle this would take over 12 s.
+            wait_for_condition 80 100 {
+                [r dbsize] == 0
+            } else {
+                fail_with_state "active expiry left [r dbsize] keys after [expr {[clock milliseconds] - $start}] ms"
+            }
+            assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
+        } {} {needs:debug}
+
         test "A command on a key pending deletion waits, then sees no key ($engine)" {
             r flushall
             r debug set-active-expire 0

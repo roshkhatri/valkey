@@ -1188,18 +1188,16 @@ static void submitDelete(serverDb *db, robj *entry) {
  * delete never meets a newer put of the same key.
  * TODO(#45): a write in MULTI or a script to a key it doesn't declare can
  * remove or recreate a key pending deletion, and DEL replies 1. */
-bool extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
-    if (!ext_storage.open) return true;
+extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
+    if (!ext_storage.open) return EXT_STORAGE_EXPIRE_NOW;
     if (entry == NULL) entry = dbFind(db, objectGetVal(key));
-    if (entry == NULL || extStorageIsMemoryOnly(entry)) return true;
+    if (entry == NULL || extStorageIsMemoryOnly(entry)) return EXT_STORAGE_EXPIRE_NOW;
 
     storageState state = getStorageState(entry);
-    if (state == STORAGE_STATE_ONLY_FLASH) {
-        submitDelete(db, entry);
-    } else if (state != STORAGE_STATE_PENDING_DELETION) {
-        ext_storage.stats.total_num_expiry_skipped_in_transit++;
-    }
-    return false;
+    if (state == STORAGE_STATE_ONLY_FLASH) submitDelete(db, entry);
+    if (getStorageState(entry) == STORAGE_STATE_PENDING_DELETION) return EXT_STORAGE_EXPIRE_DELETING;
+    if (state != STORAGE_STATE_ONLY_FLASH) ext_storage.stats.total_num_expiry_skipped_in_transit++;
+    return EXT_STORAGE_EXPIRE_LATER;
 }
 
 /* Returns true if the client was blocked and the command must not run now.

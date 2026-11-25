@@ -70,25 +70,28 @@ does not decide between expiry and DEL by checking the TTL.
 
 `expireIfNeededWithDictIndex()` and `activeExpireCycleTryExpire()` call
 `extStorageTryExpire(db, key, entry)` once they have decided an expired key
-should be deleted. It returns whether the key can be deleted now. Built out, it
-is an inline that returns true.
+should be deleted. It returns `EXT_STORAGE_EXPIRE_NOW` (delete it now),
+`EXT_STORAGE_EXPIRE_DELETING` (the delete of its flash record is in flight) or
+`EXT_STORAGE_EXPIRE_LATER` (nothing was started). Built out, it is an inline
+that returns `NOW`.
 
-- `ONLY_MEMORY`, or data tiering off: true, the key is deleted as usual.
+- `ONLY_MEMORY`, or data tiering off: `NOW`, the key is deleted as usual.
 - `ONLY_FLASH`: submit `del_async` with a request that holds the entry and the
   db id. On `STORAGE_OK` the request takes an entry reference and the entry
   becomes `PENDING_DELETION`. On `STORAGE_WOULDBLOCK` nothing changes and
   `total_num_expiry_skipped_queue_full` goes up. Any other answer changes
-  nothing and counts in `total_num_deletes_refused`. Returns false.
-- `PENDING_DELETION`: false, the delete is already in flight.
-- `COPYING_TO_FLASH` or `COPYING_TO_MEMORY`: false, and
+  nothing and counts in `total_num_deletes_refused`. Returns `DELETING` when
+  the delete was accepted, `LATER` otherwise.
+- `PENDING_DELETION`: `DELETING`, the delete is already in flight.
+- `COPYING_TO_FLASH` or `COPYING_TO_MEMORY`: `LATER`, and
   `total_num_expiry_skipped_in_transit` goes up.
 
-False means "expired, not deleted yet", so callers return `KEY_EXPIRED` or skip
-the key. The hook never polls, waits or panics. Unlike `fetchItem()` it does not
+Anything but `NOW` means "expired, not deleted yet", so lookups return
+`KEY_EXPIRED`. The hook never polls, waits or panics. Unlike `fetchItem()` it does not
 wait for room in a full queue.
 
 This is the hook form rule A.1.1 allows: core calls one tiering function and
-gets a yes or no answer. It does not read the storage state itself.
+gets an answer. It does not read the storage state itself.
 
 ### 3. Passive expiry (#56)
 
@@ -104,8 +107,10 @@ the key stays `ONLY_FLASH` and the guard fetches it as before.
 
 ### 4. Active expiry (#57)
 
-`activeExpireCycleTryExpire()` returns 0 when the hook returns false. The key
-stays, and a later cycle submits the delete or finds it pending.
+`activeExpireCycleTryExpire()` returns 1 for `DELETING`, so the key counts as
+expired and the cycle keeps going through a db full of expired keys on flash,
+the same as for keys in memory. It returns 0 for `LATER`, and a later cycle
+tries the key again.
 
 ### 5. The delete completion
 
@@ -209,12 +214,43 @@ lets replicas spill them.
 - RANDOMKEY on a primary returns nil after its tries when every key is volatile
   and expired but can't be deleted yet (on flash with a delete in flight, or in
   transit), although such keys still exist. Upstream deletes expired keys as
-  it meets them, so it returns nil only once the db is empty.
+  it meets them, so it returns nil only once the db is empty. This is option
+  A1 in "RANDOMKEY: open decision" below.
 - A command on an expired key on flash waits for the delete before it replies.
   If the delete finishes during CLIENT PAUSE WRITE, the command waits until the
   pause ends.
 - `expired` events, `expired_keys` and the propagated DEL for a key on flash
   come when the delete completes, not when the key is first found expired.
+
+## RANDOMKEY: open decision
+
+Problem: an expired key on flash can't leave the db until its delete
+completes, and completions are handled only between commands. Upstream
+`dbRandomKey()` on a primary deletes each expired key it picks and picks
+again. If every key is expired and on flash, that loop never ends.
+
+**Option A, submit and move on.** This is the current code. An expired key
+on flash gets its delete sent and the loop picks again. Keys already pending
+deletion or in transit are skipped. When every key in the db has a TTL, the
+loop gives up after 100 such tries. On give-up it can:
+
+- A1: return nil. This is what the code does today. Nil can come back while
+  expired keys still exist, which breaks the "nil only when the db is empty"
+  contract.
+- A2: return the last key name picked, as upstream does on replicas. A GET on
+  that name then waits for the delete and gets nil.
+
+Cost: no waiting on flash, and no completions run inside a command.
+
+**Option B, wait for completions inside the loop.** This is what ElastiCache
+does. It handles finished storage requests after each expired pick, so
+pending keys really leave the db. Handling only what has already finished
+still needs a try limit. Waiting for the deletes stalls the valkey server for
+the flash latency. Either way, completion code (spills, fetches, propagated
+DELs, the pause hold, waking clients) runs inside a command, and every
+completion path would need a review for that.
+
+Decision: open. The current code is A1.
 
 ## Metrics
 
@@ -261,11 +297,15 @@ Tcl in `tests/unit/ext-storage.tcl`, each on the mock and FlashCache:
 11. A delete that completes during CLIENT PAUSE WRITE is deferred, the key
     stays until the pause ends, then one UNLINK is propagated.
 12. A replica keeps keys with a TTL in memory (the throttle test).
+13. Active expiry removes 3000 cold expired keys on flash within 8 s, with no
+    fetch.
 
 Tcl in `tests/unit/moduleapi/storage_engine.tcl`: with the `hellostorage`
 module loaded with `faildeletes`, a GET on an expired key on flash replies
 within a deadline, the key is removed and the failed delete is counted, and
-active expiry does the same.
+active expiry does the same. With the `hooks` module loaded, which subscribes
+to key events, an expired key in memory gets one key event and an expired key
+on flash gets none.
 
 gtest in `src/unit/test_ext_storage.cpp`: a primary spills keys with a TTL and a
 replica does not, the guard puts an expired key on flash in `PENDING_DELETION`
@@ -286,5 +326,7 @@ and the completion removes it, and a full queue makes the guard fetch instead.
 - MOVE and COPY into another db where the destination is an expired key on
   flash: TODO, issue not filed yet.
 - Writes in MULTI or a script to an undeclared key pending deletion: TODO(#45).
-- When module values spill (#81), the module's unlink callback gets a
-  value-less entry: TODO(#81) at `moduleNotifyKeyUnlink`.
+- Modules get no unlink key event for a key on flash, since its value is not
+  in memory: TODO(#81) at `moduleNotifyKeyUnlink`.
+- AOF rewrite without the RDB preamble and atomic slot migration assert that
+  every value is in memory: TODO(#64) in `rewriteObjectRio()`.
