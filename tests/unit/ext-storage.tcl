@@ -1167,6 +1167,54 @@ if {$tiering_built} {
             close_replication_stream $repl
             r debug set-active-expire 1
         } {OK} {needs:debug needs:repl}
+
+        test "During CLIENT PAUSE WRITE a read of a key pending deletion sees no key at once, and writes wait ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            set repl [attach_to_replication_stream]
+            r set k [string repeat x 1000] PX 200
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            after 250
+            r debug ext-storage pause-foreground 1
+            assert_equal {0 {}} [r scan 0]
+            r client pause 10000 write
+            r debug ext-storage pause-foreground 0
+            wait_for_condition 100 50 {
+                [storage_info num_keys_deletion_deferred] == 1
+            } else {
+                fail_with_state "the delete didn't finish"
+            }
+            set start [clock milliseconds]
+            assert_equal {} [r get k]
+            assert_equal 0 [r exists k]
+            assert_lessthan [expr {[clock milliseconds] - $start}] 2000
+            assert_equal 1 [r dbsize]
+            # MEMORY USAGE reads the value without upstream expiry, so it waits.
+            set rd_usage [valkey_deferring_client]
+            $rd_usage memory usage k
+            wait_for_blocked_clients_count 1
+            set rd_set [valkey_deferring_client]
+            $rd_set set k new
+            wait_for_blocked_clients_count 2
+            assert_equal 1 [r dbsize]
+            r client unpause
+            wait_for_blocked_clients_count 0
+            assert_equal OK [$rd_set read]
+            set usage [$rd_usage read]
+            assert {$usage eq {} || [string is integer -strict $usage]}
+            assert_equal new [r get k]
+            assert_replication_stream $repl {
+                {select *}
+                {set k *}
+                {unlink k}
+                {set k new}
+            }
+            close_replication_stream $repl
+            $rd_usage close
+            $rd_set close
+            r debug set-active-expire 1
+        } {OK} {needs:debug needs:repl}
     }
     file delete -force $path
 
@@ -1262,6 +1310,53 @@ if {$tiering_built} {
             assert_equal [string repeat x 1000] [$rd read]
             $rd close
             $replica config set ext-storage-throttle-enabled no maxmemory 0
+        } {OK} {needs:debug}
+
+        # A replica refuses to spill keys with a TTL, so the key goes to flash
+        # while this valkey server is the primary, and the roles then swap.
+        test "A replica read of an expired key on flash sees no key and fetches nothing ($engine)" {
+            $primary flushall
+            wait_for_condition 50 100 {
+                [$replica dbsize] == 0
+            } else {
+                fail_with_state "the flush didn't reach the replica"
+            }
+            $primary debug set-active-expire 0
+            $replica debug set-active-expire 0
+            $replica replicaof no one
+            $primary replicaof [srv 0 host] [srv 0 port]
+            wait_for_sync $primary
+            $replica set k [string repeat x 1000] PX 300
+            assert_equal OK [$replica debug ext-storage spill k]
+            wait_for_flash k
+            wait_for_condition 50 100 {
+                [$primary exists k] == 1
+            } else {
+                fail_with_state "the key didn't reach the other valkey server"
+            }
+            # A partial resync keeps the key on flash.
+            $primary replicaof no one
+            $replica replicaof [srv -1 host] [srv -1 port]
+            wait_for_sync $replica
+            assert_match {* storage_state:2 *} [$replica debug object k fast]
+            after 350
+            set fetched [storage_info total_num_items_fetched_from_storage]
+            assert_equal {} [$replica get k]
+            assert_equal 0 [$replica exists k]
+            assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
+            assert_equal 1 [$replica dbsize]
+            assert_match {* storage_state:2 *} [$replica debug object k fast]
+            # TODO(#74): the primary's DEL of a key on flash would block the
+            # primary's client. Promoted, the replica expires the key itself.
+            $replica replicaof no one
+            $replica debug set-active-expire 1
+            wait_for_condition 50 100 {
+                [$replica dbsize] == 0
+            } else {
+                fail_with_state "the key didn't expire"
+            }
+            assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
+            $primary debug set-active-expire 1
         } {OK} {needs:debug}
     }
     }

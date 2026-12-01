@@ -486,7 +486,9 @@ robj *dbRandomKey(serverDb *db) {
             if (status != KEY_VALID) {
                 decrRefCount(keyobj);
                 /* A key on flash can't be deleted at once. Give up after some
-                 * tries if every key is like that. */
+                 * tries if every key is like that.
+                 * TODO(RANDOMKEY on flash issue not filed yet): this nil can
+                 * come back while expired keys on flash are still in the db. */
                 if (status == KEY_EXPIRED && allvolatile && !keeps_expired && --maxtries == 0) return NULL;
                 continue; /* search for another key. This expired. */
             }

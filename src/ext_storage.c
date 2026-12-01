@@ -1200,6 +1200,18 @@ extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry)
     return EXT_STORAGE_EXPIRE_LATER;
 }
 
+/* True when the client's read-only command sees expired keys as missing
+ * without deleting them, as on a replica or while expiry is paused. Its lookup
+ * then never reads an expired key's value. Import mode keeps the fetch, and
+ * MEMORY USAGE reads the value without upstream expiry.
+ * TODO(module keymiss read issue not filed yet): a module keyspace callback
+ * runs with lazy expiry off, so opening the missed key reads its NULL value. */
+static bool readsExpiredKeysAsMissing(client *c) {
+    if (!(c->cmd->flags & CMD_READONLY) || c->cmd->proc == memoryCommand) return false;
+    if (server.primary_host == NULL && server.import_mode) return false;
+    return getExpirationPolicyWithFlags(0) == POLICY_KEEP_EXPIRED;
+}
+
 /* Returns true if the client was blocked and the command must not run now.
  * TODO(#45): keys fetched while a MULTI command is queued can be spilled again
  * before EXEC, which has no keys of its own to block on.
@@ -1218,9 +1230,18 @@ bool extStorageBlockClientIfRequired(client *c) {
     robj *stackbuf[MAX_NUM_KEYS_FOR_STACK_BUFFER];
     robj **keys = numkeys <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * numkeys);
     int n = 0;
+    bool reads_expired_as_missing = readsExpiredKeysAsMissing(c);
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));
+        /* Such a read of an expired key on flash or pending deletion needs no
+         * fetch and no wait. */
+        if (reads_expired_as_missing && item &&
+            (getStorageState(item) == STORAGE_STATE_ONLY_FLASH ||
+             getStorageState(item) == STORAGE_STATE_PENDING_DELETION) &&
+            expireIfNeeded(c->db, key, item, 0) == KEY_EXPIRED) {
+            continue;
+        }
         /* An expired key on flash starts its delete here rather than a fetch,
          * and the command waits for it. It is fetched when a lookup wouldn't
          * delete it, or the storage engine can't take the delete yet.
