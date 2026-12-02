@@ -40,6 +40,7 @@
 #include "cluster_migrateslots.h"
 #include "util.h"
 #include "bgiteration.h"
+#include "ext_storage.h"
 
 /*-----------------------------------------------------------------------------
  * Incremental collection of expired keys.
@@ -68,6 +69,13 @@ int activeExpireCycleTryExpire(serverDb *db, robj *val, mstime_t now, int didx) 
     mstime_t t = objectGetExpire(val);
     serverAssert(t >= 0);
     if (now > t) {
+        /* A key on flash leaves once its record is deleted from the storage
+         * engine. A delete started here counts as expired, so the cycle keeps
+         * going. A key already pending deletion, or that can't start one, is
+         * not counted. */
+        extStorageExpireResult result = extStorageTryExpire(db, NULL, val);
+        if (result == EXT_STORAGE_EXPIRE_DELETING) return 1;
+        if (result == EXT_STORAGE_EXPIRE_LATER) return 0;
         enterExecutionUnit(1, 0);
         sds key = objectGetKey(val);
         robj *keyobj = createStringObject(key, sdslen(key));
