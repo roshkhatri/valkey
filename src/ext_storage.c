@@ -1250,9 +1250,32 @@ static bool isDeleteWithoutValue(client *c) {
     return !c->flag.multi && !mustObeyClient(c);
 }
 
+/* True when a read-only command of 'c' sees the expired key on flash, with a
+ * request in flight or pending deletion as missing without deleting it, as on
+ * a replica or while expiry is paused. Its lookup then never reads the
+ * value. Import mode keeps the fetch, and MEMORY USAGE reads the value without
+ * upstream expiry.
+ * TODO(module keymiss read issue not filed yet): a module keyspace callback
+ * runs with lazy expiry off, so opening the missed key reads its NULL value. */
+static bool readSeesKeyAsMissing(client *c, robj *key, robj *item) {
+    if (item == NULL) return false;
+    storageState state = getStorageState(item);
+    if (state != STORAGE_STATE_ONLY_FLASH && state != STORAGE_STATE_COPYING_TO_MEMORY &&
+        state != STORAGE_STATE_PENDING_DELETION) {
+        return false;
+    }
+    if (!(c->cmd->flags & CMD_READONLY) || c->cmd->proc == memoryCommand) return false;
+    if (server.primary_host == NULL && server.import_mode) return false;
+    if (getExpirationPolicyWithFlags(0) != POLICY_KEEP_EXPIRED) return false;
+    return expireIfNeeded(c->db, key, item, 0) == KEY_EXPIRED;
+}
+
 /* Returns true if the client was blocked and the command must not run now.
  * TODO(#45): keys fetched while a MULTI command is queued can be spilled again
- * before EXEC, which has no keys of its own to block on. */
+ * before EXEC, which has no keys of its own to block on.
+ * TODO(MOVE and COPY into another db issue not filed yet): only keys in the
+ * client's db are checked, so an expired key on flash in the destination db
+ * makes the command think the destination is free. */
 bool extStorageBlockClientIfRequired(client *c) {
     if (!ext_storage.open) return false;
     if (!doesCommandHaveKeys(c->cmd)) return false;
@@ -1266,9 +1289,21 @@ bool extStorageBlockClientIfRequired(client *c) {
     robj **keys = numkeys <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * numkeys);
     int n = 0;
     bool is_delete = isDeleteWithoutValue(c);
+    bool postpone = false;
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));
+        if (readSeesKeyAsMissing(c, key, item)) continue;
+        /* An expired key whose flash record is deleted is removed here. While
+         * expiry is paused, the command waits for the pause to end instead. */
+        if (item != NULL && getStorageState(item) == STORAGE_STATE_PENDING_DELETION) {
+            keyStatus status = expireIfNeeded(c->db, key, item, 0);
+            if (status == KEY_DELETED) continue;
+            if (status == KEY_EXPIRED && isPausedActions(PAUSE_ACTION_EXPIRE)) {
+                postpone = true;
+                break;
+            }
+        }
         /* Any DEL or UNLINK removes a key whose flash record is deleted, then
          * the others see it gone.
          * TODO(rejected DEL rerun issue not filed yet): if the DEL that
@@ -1280,11 +1315,13 @@ bool extStorageBlockClientIfRequired(client *c) {
             unblockClientsInUseOnKey(key);
             continue;
         }
-        /* A DEL or UNLINK deletes the flash record of a key that hasn't expired
-         * and never fetches its value. On a full queue the delete waits for a
-         * slot. An expired key is fetched, so upstream expiry removes it and
-         * the DEL doesn't count it. */
-        if (is_delete && shouldFetchItem(item) && !timestampIsExpired(objectGetExpire(item))) {
+        /* An expired key on flash starts its delete here rather than a fetch,
+         * and the command waits for it. It is fetched when a lookup wouldn't
+         * delete it, or the storage engine can't take the delete yet. */
+        if (shouldFetchItem(item)) expireIfNeeded(c->db, key, item, 0);
+        /* A DEL or UNLINK deletes the flash record and never fetches the value.
+         * On a full queue the delete waits for a slot. */
+        if (is_delete && shouldFetchItem(item)) {
             if (submitDelete(c->db, item, false) == STORAGE_WOULDBLOCK) deferDelete(c->db, item);
             keys[n++] = key;
             continue;
@@ -1293,11 +1330,15 @@ bool extStorageBlockClientIfRequired(client *c) {
         /* fetchItem should go last because it can mutate the storage state. */
         if (shouldFetchItem(item)) fetchItem(c->db, key);
     }
-    if (n > 0) blockClientInUseOnKeys(c, n, keys); /* All the keys that spilled. */
+    if (postpone) {
+        blockPostponeClient(c);
+    } else if (n > 0) {
+        blockClientInUseOnKeys(c, n, keys); /* All the keys that spilled. */
+    }
 
     if (keys != stackbuf) zfree(keys);
     getKeysFreeResult(&result);
-    return n > 0;
+    return postpone || n > 0;
 }
 
 /* Keys spilled per call, to bound the time spent selecting. */

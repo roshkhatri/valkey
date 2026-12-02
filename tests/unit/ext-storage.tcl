@@ -1167,19 +1167,26 @@ if {$tiering_built} {
             } {OK} {needs:debug}
         }
 
-        # Commands still fetch the key first, then upstream expiry deletes it in memory.
-        test "A command on an expired key on flash fetches it, then expiry deletes it in memory ($engine)" {
+        test "A command on an expired key on flash sees no key and nothing is fetched ($engine)" {
             r flushall
             r debug set-active-expire 0
-            wait_past [spill_with_ttl k [string repeat x 1000]]
+            # Lazy free can't size a value on flash, so this checks the default.
+            assert_equal {lazyfree-lazy-expire yes} [r config get lazyfree-lazy-expire]
+            # Over list-max-listpack-size, so it's a quicklist.
+            r rpush list [string repeat x 10000]
+            set deadline [expr {[clock milliseconds] + 1000}]
+            r pexpireat list $deadline
+            assert_equal OK [r debug ext-storage spill list]
+            wait_for_flash list
+            wait_past $deadline
             set fetched [storage_info total_num_items_fetched_from_storage]
-            set on_storage [storage_info total_num_keys_expired_on_storage]
             set expired [s expired_keys]
-            assert_equal {} [r get k]
+            set on_storage [storage_info total_num_keys_expired_on_storage]
+            assert_equal 0 [r llen list]
             assert_equal 0 [r dbsize]
-            assert_equal [expr {$fetched + 1}] [storage_info total_num_items_fetched_from_storage]
+            assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
             assert_equal [expr {$expired + 1}] [s expired_keys]
-            assert_equal $on_storage [storage_info total_num_keys_expired_on_storage]
+            assert_equal [expr {$on_storage + 1}] [storage_info total_num_keys_expired_on_storage]
             r debug set-active-expire 1
         } {OK} {needs:debug}
 
@@ -1258,6 +1265,48 @@ if {$tiering_built} {
             assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
         } {} {needs:debug}
 
+        test "A command on a key pending deletion waits, then sees no key ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            set val [string repeat x 1000]
+            set rd [valkey_deferring_client]
+            for {set i 0} {$i < 5} {incr i} {
+                wait_past [spill_with_ttl k $val 500]
+                # The held delete keeps the key pending deletion.
+                r debug ext-storage pause-background 1
+                $rd set k $val$i
+                wait_for_blocked_clients_count 1
+                assert_equal 1 [storage_info num_items_deleting_from_storage]
+                assert_equal 1 [r dbsize]
+                r debug ext-storage pause-background 0
+                wait_for_blocked_clients_count 0
+                assert_equal OK [$rd read]
+                assert_equal -1 [r ttl k]
+                # The new value goes to flash and reads back.
+                assert_equal OK [r debug ext-storage spill k]
+                wait_for_flash k
+                assert_equal $val$i [r get k]
+                r del k
+            }
+            $rd close
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
+        test "A key set again right after it expires on flash keeps the new value ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            set val [string repeat x 1000]
+            for {set i 0} {$i < 20} {incr i} {
+                wait_past [spill_with_ttl k $val 500]
+                assert_equal OK [r set k $val$i]
+                assert_equal OK [r debug ext-storage spill k]
+                wait_for_flash k
+                assert_equal $val$i [r get k]
+                r del k
+            }
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
         test "A fetch in flight for a key that expires returns no key ($engine)" {
             r flushall
             r debug set-active-expire 0
@@ -1324,6 +1373,22 @@ if {$tiering_built} {
             close_replication_stream $repl
         } {} {needs:debug needs:repl}
 
+        test "A client blocked on a key pending deletion wakes when a script deletes the key ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            wait_past [spill_with_ttl k [string repeat x 1000]]
+            r debug ext-storage pause-background 1
+            set rd [valkey_deferring_client]
+            $rd get k
+            wait_for_blocked_clients_count 1
+            r eval {return redis.call('del','k')} 0
+            r debug ext-storage pause-background 0
+            wait_for_blocked_clients_count 0
+            assert_equal {} [$rd read]
+            $rd close
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
         test "A delete that finishes during CLIENT PAUSE WRITE removes the key after the pause ($engine)" {
             r flushall
             r debug set-active-expire 0
@@ -1365,6 +1430,96 @@ if {$tiering_built} {
             }
             close_replication_stream $repl
         } {} {needs:debug needs:repl}
+
+        test "During CLIENT PAUSE WRITE a read of a key pending deletion sees no key at once, and writes wait ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            set repl [attach_to_replication_stream]
+            set val [string repeat x 1000]
+            set deadline [expr {[clock milliseconds] + 1000}]
+            r set k $val PXAT $deadline
+            r set w $val PXAT $deadline
+            assert_equal OK [r debug ext-storage spill k w]
+            wait_for_flash k w
+            wait_past $deadline
+            r debug ext-storage pause-foreground 1
+            assert_equal {0 {}} [r scan 0]
+            r client pause 10000 write
+            set rd_usage [valkey_deferring_client]
+            set rd_set [valkey_deferring_client]
+            if {[catch {
+                r debug ext-storage pause-foreground 0
+                wait_for_condition 100 50 {
+                    [storage_info num_keys_pending_deletion] == 2
+                } else {
+                    fail_with_state "the deletes didn't finish"
+                }
+                set start [clock milliseconds]
+                assert_equal {} [r get k]
+                assert_equal 0 [r exists k]
+                assert_lessthan [expr {[clock milliseconds] - $start}] 2000
+                assert_equal 2 [r dbsize]
+                # MEMORY USAGE reads the value without upstream expiry, so it waits.
+                $rd_usage memory usage k
+                wait_for_blocked_clients_count 1
+                $rd_set set w new
+                wait_for_blocked_clients_count 2
+                assert_equal 2 [r dbsize]
+            } err]} {
+                r client unpause
+                error $err
+            }
+            r client unpause
+            wait_for_blocked_clients_count 0
+            assert_equal {} [$rd_usage read]
+            assert_equal OK [$rd_set read]
+            assert_equal new [r get w]
+            assert_replication_stream $repl {
+                {select *}
+                {set k *}
+                {set w *}
+                {unlink k}
+                {multi}
+                {unlink w}
+                {set w new}
+                {exec}
+            }
+            close_replication_stream $repl
+            $rd_usage close
+            $rd_set close
+            r debug set-active-expire 1
+        } {OK} {needs:debug needs:repl}
+
+        test "A read blocked on a key pending deletion sees no key once its delete finishes during CLIENT PAUSE WRITE ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            wait_past [spill_with_ttl k [string repeat x 1000]]
+            r debug ext-storage pause-background 1
+            set rd [valkey_deferring_client]
+            $rd get k
+            wait_for_blocked_clients_count 1
+            assert_equal 1 [storage_info num_items_deleting_from_storage]
+            r client pause 10000 write
+            if {[catch {
+                r debug ext-storage pause-background 0
+                wait_for_blocked_clients_count 0
+                assert_equal {} [$rd read]
+                assert_equal 1 [storage_info num_keys_pending_deletion]
+                assert_equal 1 [r dbsize]
+            } err]} {
+                r client unpause
+                error $err
+            }
+            r client unpause
+            # The next expiry removes the key.
+            r debug set-active-expire 1
+            wait_for_condition 100 50 {
+                [r dbsize] == 0
+            } else {
+                fail_with_state "the key wasn't removed after the pause"
+            }
+            $rd close
+        } {0} {needs:debug}
 
         test "Flush removes a key whose finished delete is held, and SWAPDB replies TRYAGAIN ($engine)" {
             foreach cmd {{swapdb 9 8} {flushall} {flushall async} {flushdb}} {
@@ -1456,6 +1611,29 @@ if {$tiering_built} {
                 [r dbsize] == 50
             } else {
                 fail_with_state "the expired keys didn't leave"
+            }
+        } {} {needs:debug}
+
+        test "In import mode a read of an expired key on flash fetches it and sees no key ($engine)" {
+            r flushall
+            r debug set-active-expire 0
+            wait_past [spill_with_ttl k [string repeat x 1000]]
+            set fetched [storage_info total_num_items_fetched_from_storage]
+            r config set import-mode yes
+            if {[catch {
+                assert_equal {} [r get k]
+                assert_equal [expr {$fetched + 1}] [storage_info total_num_items_fetched_from_storage]
+                assert_equal 1 [r dbsize]
+            } err]} {
+                r config set import-mode no
+                error $err
+            }
+            r config set import-mode no
+            r debug set-active-expire 1
+            wait_for_condition 100 50 {
+                [r dbsize] == 0
+            } else {
+                fail_with_state "the key didn't expire"
             }
         } {} {needs:debug}
     }
@@ -1553,6 +1731,40 @@ if {$tiering_built} {
             assert_equal [string repeat x 1000] [$rd read]
             $rd close
             $replica config set ext-storage-throttle-enabled no maxmemory 0
+        } {OK} {needs:debug}
+
+        test "A replica read of an expired key on flash sees no key and fetches nothing ($engine)" {
+            demote_with_expired_key_on_flash k
+            assert_match {* storage_state:2 *} [$replica debug object k fast]
+            set fetched [storage_info total_num_items_fetched_from_storage]
+            assert_equal {} [$replica get k]
+            assert_equal 0 [$replica exists k]
+            assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
+            assert_equal 1 [$replica dbsize]
+            assert_match {* storage_state:2 *} [$replica debug object k fast]
+            # TODO(#74): the primary's DEL of a key on flash would block the
+            # primary's client. Promoted, the replica expires the key itself.
+            $replica replicaof no one
+            $replica debug set-active-expire 1
+            wait_for_condition 50 100 {
+                [$replica dbsize] == 0
+            } else {
+                fail_with_state "the key didn't expire"
+            }
+            assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
+            $primary debug set-active-expire 1
+        } {OK} {needs:debug}
+
+        test "A writable replica's write to an expired key on flash replaces the key ($engine)" {
+            demote_with_expired_key_on_flash k
+            assert_match {* storage_state:2 *} [$replica debug object k fast]
+            $replica config set replica-read-only no
+            assert_equal OK [$replica set k new]
+            assert_equal new [$replica get k]
+            $replica config set replica-read-only yes
+            $replica replicaof no one
+            $replica debug set-active-expire 1
+            $primary debug set-active-expire 1
         } {OK} {needs:debug}
 
         test "A primary demoted with a delete in flight removes the key without propagating it ($engine)" {
