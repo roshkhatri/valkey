@@ -3200,6 +3200,48 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchWaitsForTheFetch) {
     server.clients_index = NULL;
 }
 
+/* An expired key on flash has its record deleted instead of fetched. The
+ * command waits for the delete, then finds no key. */
+TEST_F(BlockClientTest, AnExpiredKeyOnFlashIsDeletedInsteadOfFetched) {
+    robj *entry = addExpiredFlashKey("a");
+    client *c = makeClient("get a");
+
+    EXPECT_TRUE(extStorageBlockClientIfRequired(c));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(numFetching(), 0u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+
+    startKeyDeletes();
+    for (int i = 0; i < 16 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
+        extStorageBeforeSleep();
+    }
+    endKeyDeletes();
+    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_FALSE(isBlocked(c));
+    sds name = sdsnew("a");
+    EXPECT_EQ(dbFind(server.db[0], name), nullptr);
+    sdsfree(name);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+    EXPECT_EQ(numFetched(), 0u);
+}
+
+/* The delete doesn't wait for room. With a full queue the key stays on flash
+ * and the command's fetch waits for a slot as for any other key. */
+TEST_F(BlockClientTest, AnExpiredKeyOnFlashIsFetchedWhenTheEngineQueueIsFull) {
+    robj *entry = addExpiredFlashKey("a");
+    client *c = makeClient("get a");
+    fillEngineQueue();
+
+    EXPECT_TRUE(extStorageBlockClientIfRequired(c));
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_queue_full:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(numDeferred(), 1u);
+
+    waitForFetches(c);
+    EXPECT_FALSE(isBlocked(c));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_MEMORY);
+}
+
 /* Runs the expiry hook on 'entry' and returns its result. */
 static extStorageExpireResult tryExpire(robj *entry) {
     return extStorageTryExpire(server.db[0], NULL, entry);

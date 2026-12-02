@@ -57,6 +57,8 @@ static bool criteriaProc(client *c, void *priv_data) {
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
+    /* TODO(#136): an expired key on flash counts as a fetch, although its
+     * command only waits for a delete. */
     bool fetches = false;
     for (int i = 0; i < numkeys && !fetches; i++) {
         robj *item = dbFind(c->db, objectGetVal(c->argv[result.keys[i].pos]));
