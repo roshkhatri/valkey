@@ -2386,7 +2386,8 @@ int rewriteObjectRio(rio *aof, robj *o, int db_num) {
     robj key;
     long long expiretime;
 
-    /* TODO(#64): a value that isn't only in memory can't be rewritten yet. */
+    /* TODO(#64): a value that isn't only in memory can't be rewritten yet.
+     * Keys with a TTL now spill on a primary too, so they reach this. */
     serverAssert(extStorageIsMemoryOnly(o));
 
     keystr = objectGetKey(o);

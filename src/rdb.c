@@ -1367,7 +1367,8 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     }
 
     /* TODO(#64): a value that isn't only in memory can't be saved yet. A key
-     * pending deletion is logically gone and should be skipped. */
+     * pending deletion is logically gone and should be skipped. Keys with a TTL
+     * now spill on a primary too, so a dataset of only such keys reaches this. */
     serverAssert(extStorageIsMemoryOnly(val));
 
     /* Save the expire time */

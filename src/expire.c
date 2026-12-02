@@ -70,8 +70,9 @@ int activeExpireCycleTryExpire(serverDb *db, robj *val, mstime_t now, int didx) 
     serverAssert(t >= 0);
     if (now > t) {
         /* A key on flash leaves once its record is deleted from the storage
-         * engine. A started delete counts as expired, so the cycle keeps
-         * going. A key that can't start one is tried again later. */
+         * engine. A delete started here counts as expired, so the cycle keeps
+         * going. A key already pending deletion, or that can't start one, is
+         * not counted. */
         extStorageExpireResult result = extStorageTryExpire(db, NULL, val);
         if (result == EXT_STORAGE_EXPIRE_DELETING) return 1;
         if (result == EXT_STORAGE_EXPIRE_LATER) return 0;

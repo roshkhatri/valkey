@@ -58,8 +58,7 @@ typedef struct extStorageStats {
     uint64_t total_num_items_fetched;
     /* Deletes that completed successfully. */
     uint64_t total_num_items_deleted;
-    /* Deletes that completed with an error. The key is still removed, so its
-     * record may stay on flash. */
+    /* Deletes that completed with an error. */
     uint64_t total_num_delete_errors;
     /* Deletes the storage engine refused for a reason other than a full queue. */
     uint64_t total_num_deletes_refused;
@@ -67,9 +66,9 @@ typedef struct extStorageStats {
     uint64_t num_items_deleting;
     /* Expired keys on flash deleted without a fetch. */
     uint64_t total_num_keys_expired_on_storage;
-    /* Expiries put off because the key was being spilled or fetched. */
+    /* Expiry attempts skipped because the key was being spilled or fetched. */
     uint64_t total_num_expiry_skipped_in_transit;
-    /* Expiries put off because the storage engine's queue was full. */
+    /* Expiry attempts skipped because the storage engine's queue was full. */
     uint64_t total_num_expiry_skipped_queue_full;
     /* Fetches the storage engine accepted whose completion is not handled yet. */
     uint64_t num_items_fetching;
@@ -163,8 +162,8 @@ static_assert(offsetof(spillRequest, request) == 0, "spillRequest is cast from i
 
 /* A delete request. The entry stays in the keyspace until the completion. */
 typedef struct deleteRequest {
-    storageRequestContext request;
-    int dbid;
+    storageRequestContext request; /* Holds the entry of the expired key. */
+    int dbid;                      /* Db the key was in when the delete started. */
 } deleteRequest;
 static_assert(offsetof(deleteRequest, request) == 0, "deleteRequest is cast from its storageRequestContext");
 
@@ -430,14 +429,8 @@ static void handleGetCompletion(const storageCompletion *completion);
 static void retryDeferredFetches(void);
 static void dropDeferredFetch(listNode *ln);
 static mstime_t oldestDeferredFetchMs(void);
-
-storageState getStorageState(const robj *o) {
-    return (storageState)o->storage_state;
-}
-
-void setStorageState(robj *o, storageState state) {
-    o->storage_state = state;
-}
+storageState getStorageState(const robj *o);
+void setStorageState(robj *o, storageState state);
 
 /* Removes an expired key once its delete finished, then wakes the clients
  * blocked on its name, whether or not the key is still in its db. Returns
@@ -453,6 +446,9 @@ static bool finishPendingDeletion(deleteRequest *req, bool force) {
     if (in_db && !is_replica && !force && getExpirationPolicyWithFlags(0) != POLICY_DELETE_EXPIRED) return false;
 
     robj *key = createStringObject(name, sdslen(name));
+    /* TODO(nested drain issue not filed yet): a module that flushes or swaps
+     * dbs from the expired event waits in the drain for completions this poll
+     * batch has not handled yet, and hangs. */
     if (in_db) {
         enterExecutionUnit(1, 0);
         if (is_replica) {
@@ -500,7 +496,13 @@ static void handleDeleteCompletion(const storageCompletion *completion) {
     } else {
         ext_storage.stats.total_num_delete_errors++;
     }
-    if (!finishPendingDeletion(req, false)) listAddNodeTail(ext_storage.deferred_deletes, req);
+    if (finishPendingDeletion(req, false)) return;
+    listAddNodeTail(ext_storage.deferred_deletes, req);
+    /* Clients blocked on the key run again. A read now sees the key as missing,
+     * and anything else blocks again until the key is removed. */
+    robj key;
+    initStaticStringObject(key, objectGetKey(req->request.entry));
+    unblockClientsInUseOnKey(&key);
 }
 
 /* Handles one finished request. */
@@ -718,7 +720,7 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_num_items_deleting_from_storage:%llu\r\n"
                         "ext_storage_total_num_delete_errors:%llu\r\n"
                         "ext_storage_total_num_deletes_refused:%llu\r\n"
-                        "ext_storage_num_keys_deletion_deferred:%lu\r\n"
+                        "ext_storage_num_deletes_deferred:%lu\r\n"
                         "ext_storage_total_num_keys_expired_on_storage:%llu\r\n"
                         "ext_storage_total_num_expiry_skipped_in_transit:%llu\r\n"
                         "ext_storage_total_num_expiry_skipped_queue_full:%llu\r\n"
@@ -845,18 +847,29 @@ sds extStorageEngineInfoString(sds info) {
     return ctx.info;
 }
 
+storageState getStorageState(const robj *o) {
+    return (storageState)o->storage_state;
+}
+
+void setStorageState(robj *o, storageState state) {
+    o->storage_state = state;
+}
+
 /* True when the value of 'o' may be moved to the storage engine. The value
  * must still be in memory and be the only reference to its allocation.
  * Embedded strings and INT encodings have no separate allocation to free.
  * Module values have no serializer yet (#81).
+ * An expired key stays in memory, since expiry frees it there.
  * TODO(#74): a replica keeps keys with a TTL in memory, since the primary's DEL
- * for a key on flash would block the primary's client.
+ * for a key on flash would block the primary's client. A primary demoted by
+ * failover keeps its keys with a TTL on flash, so that DEL crashes it.
  * TODO(hash field TTL spill issue not filed yet): a hash with field expirations
  * stays in memory, since field expiry reads and changes the value. */
 static bool isSpillCandidate(const robj *o) {
     if (!extStorageIsMemoryOnly(o) || o->hasembval || objectGetRefcount(o) != 1) return false;
     if (objectGetEncoding(o) == OBJ_ENCODING_INT || objectGetType(o) == OBJ_MODULE) return false;
-    if (server.primary_host && objectGetExpire(o) != EXPIRY_NONE) return false;
+    mstime_t expire = objectGetExpire(o);
+    if (expire != EXPIRY_NONE && (server.primary_host || timestampIsExpired(expire))) return false;
     return !(objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields((robj *)o));
 }
 
@@ -1187,29 +1200,38 @@ static void submitDelete(serverDb *db, robj *entry) {
  * block, and flush and SWAPDB wait for the delete, so on those paths the
  * delete never meets a newer put of the same key.
  * TODO(#45): a write in MULTI or a script to a key it doesn't declare can
- * remove or recreate a key pending deletion, and DEL replies 1. */
+ * remove or recreate a key pending deletion, and DEL replies 1. Overwriting a
+ * key on flash this way can crash, since its value is NULL. */
 extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
     if (!ext_storage.open) return EXT_STORAGE_EXPIRE_NOW;
     if (entry == NULL) entry = dbFind(db, objectGetVal(key));
     if (entry == NULL || extStorageIsMemoryOnly(entry)) return EXT_STORAGE_EXPIRE_NOW;
 
     storageState state = getStorageState(entry);
-    if (state == STORAGE_STATE_ONLY_FLASH) submitDelete(db, entry);
+    if (state == STORAGE_STATE_PENDING_DELETION) return EXT_STORAGE_EXPIRE_LATER;
+    if (state != STORAGE_STATE_ONLY_FLASH) {
+        ext_storage.stats.total_num_expiry_skipped_in_transit++;
+        return EXT_STORAGE_EXPIRE_LATER;
+    }
+    submitDelete(db, entry);
     if (getStorageState(entry) == STORAGE_STATE_PENDING_DELETION) return EXT_STORAGE_EXPIRE_DELETING;
-    if (state != STORAGE_STATE_ONLY_FLASH) ext_storage.stats.total_num_expiry_skipped_in_transit++;
     return EXT_STORAGE_EXPIRE_LATER;
 }
 
-/* True when the client's read-only command sees expired keys as missing
- * without deleting them, as on a replica or while expiry is paused. Its lookup
- * then never reads an expired key's value. Import mode keeps the fetch, and
- * MEMORY USAGE reads the value without upstream expiry.
+/* True when a read-only command of 'c' sees the expired key on flash or pending
+ * deletion as missing without deleting it, as on a replica or while expiry is
+ * paused. Its lookup then never reads the value. Import mode keeps the fetch,
+ * and MEMORY USAGE reads the value without upstream expiry.
  * TODO(module keymiss read issue not filed yet): a module keyspace callback
  * runs with lazy expiry off, so opening the missed key reads its NULL value. */
-static bool readsExpiredKeysAsMissing(client *c) {
+static bool readSeesKeyAsMissing(client *c, robj *key, robj *item) {
+    if (item == NULL) return false;
+    storageState state = getStorageState(item);
+    if (state != STORAGE_STATE_ONLY_FLASH && state != STORAGE_STATE_PENDING_DELETION) return false;
     if (!(c->cmd->flags & CMD_READONLY) || c->cmd->proc == memoryCommand) return false;
     if (server.primary_host == NULL && server.import_mode) return false;
-    return getExpirationPolicyWithFlags(0) == POLICY_KEEP_EXPIRED;
+    if (getExpirationPolicyWithFlags(0) != POLICY_KEEP_EXPIRED) return false;
+    return expireIfNeeded(c->db, key, item, 0) == KEY_EXPIRED;
 }
 
 /* Returns true if the client was blocked and the command must not run now.
@@ -1230,18 +1252,10 @@ bool extStorageBlockClientIfRequired(client *c) {
     robj *stackbuf[MAX_NUM_KEYS_FOR_STACK_BUFFER];
     robj **keys = numkeys <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * numkeys);
     int n = 0;
-    bool reads_expired_as_missing = readsExpiredKeysAsMissing(c);
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));
-        /* Such a read of an expired key on flash or pending deletion needs no
-         * fetch and no wait. */
-        if (reads_expired_as_missing && item &&
-            (getStorageState(item) == STORAGE_STATE_ONLY_FLASH ||
-             getStorageState(item) == STORAGE_STATE_PENDING_DELETION) &&
-            expireIfNeeded(c->db, key, item, 0) == KEY_EXPIRED) {
-            continue;
-        }
+        if (readSeesKeyAsMissing(c, key, item)) continue;
         /* An expired key on flash starts its delete here rather than a fetch,
          * and the command waits for it. It is fetched when a lookup wouldn't
          * delete it, or the storage engine can't take the delete yet.

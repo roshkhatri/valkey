@@ -24,10 +24,10 @@ static inline bool extStorageThrottleBandIsValid(void) {
             server.ext_storage_throttle_start_percent < server.ext_storage_throttle_max_percent);
 }
 
-/* What extStorageTryExpire() did with an expired key. */
+/* Result of extStorageTryExpire() for an expired key. */
 typedef enum {
     EXT_STORAGE_EXPIRE_NOW,      /* The key can be deleted now. */
-    EXT_STORAGE_EXPIRE_DELETING, /* The delete of its flash record is in flight. */
+    EXT_STORAGE_EXPIRE_DELETING, /* This call started the delete of its flash record. */
     EXT_STORAGE_EXPIRE_LATER,    /* Nothing was started. Try again later. */
 } extStorageExpireResult;
 
@@ -90,12 +90,12 @@ bool extStorageBlockClientIfRequired(client *c);
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 
-/* Waits for every spill and delete in flight to finish. Any DEBUG pause is
- * lifted first. */
+/* Waits for every spill and delete in flight to finish, then removes the keys
+ * of finished deletes. Any DEBUG pause is lifted first. */
 void extStorageDrain(void);
 
-/* Starts the expiry of an expired key. entry may be NULL, and is then looked
- * up by key. For a key on flash, this submits the delete of its record, and
+/* Starts the expiry of an expired key. Either key or entry may be NULL, but
+ * not both. A NULL entry is looked up by key. For a key on flash, this submits the delete of its record, and
  * the key is deleted once that completes. */
 extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry);
 

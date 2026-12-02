@@ -24,6 +24,25 @@ proc wait_for_flash {args} {
     }
 }
 
+proc ext_info {field} {
+    return [getInfoProperty [r info ext_storage] ext_storage_$field]
+}
+
+# Puts 'key' on flash with a TTL that ends after the spill, then waits until
+# the TTL has passed.
+proc put_expired_key_on_flash {key} {
+    set deadline [expr {[clock milliseconds] + 1000}]
+    r set $key [string repeat x 1000] PXAT $deadline
+    r debug ext-storage spill $key
+    wait_for_flash $key
+    assert_morethan $deadline [clock milliseconds]
+    wait_for_condition 200 50 {
+        [clock milliseconds] > $deadline
+    } else {
+        fail "the TTL of $key didn't pass"
+    }
+}
+
 # Each entry is a storage engine name and the module that provides it. The
 # built-in mock needs no module.
 set storage_engines [list mock {} hellostorage $hellostorage]
@@ -89,6 +108,42 @@ foreach {engine module} $storage_engines {
             assert_equal [string repeat h 1000] [r get held]
         } {} {needs:debug}
 
+        test "$engine: a command on a key pending deletion waits, then sees no key" {
+            r flushall
+            r debug set-active-expire 0
+            put_expired_key_on_flash k
+            # The paused foreground holds the delete's completion.
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd get k
+            wait_for_blocked_clients_count 1
+            assert_equal 1 [ext_info num_items_deleting_from_storage]
+            assert_equal 1 [r dbsize]
+            r debug ext-storage pause-foreground 0
+            wait_for_blocked_clients_count 0
+            assert_equal {} [$rd read]
+            assert_equal 0 [r dbsize]
+            $rd close
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
+        test "$engine: SWAPDB waits for a delete in flight" {
+            r flushall
+            r debug set-active-expire 0
+            put_expired_key_on_flash k
+            r debug ext-storage pause-foreground 1
+            assert_equal {0 {}} [r scan 0]
+            assert_equal 1 [ext_info num_items_deleting_from_storage]
+            assert_equal OK [r swapdb 9 8]
+            assert_equal 0 [ext_info num_items_deleting_from_storage]
+            assert_equal 0 [ext_info foreground_paused]
+            assert_equal 0 [r dbsize]
+            r select 8
+            assert_equal 0 [r dbsize]
+            r select 9
+            r debug set-active-expire 1
+        } {OK} {needs:debug}
+
         if {$module ne {}} {
             test "$engine: PAUSE-BACKGROUND is refused without pause_processing" {
                 assert_error "*does not support pausing*" {r debug ext-storage pause-background 1}
@@ -126,10 +181,6 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $he
 # Invariant under test: a failed delete still removes the expired key, so a
 # command on it gets a reply, and the record left on flash is counted.
 start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule "$hellostorage faildeletes" ext-storage-enabled yes ext-storage-engine hellostorage]] {
-    proc ext_info {field} {
-        return [getInfoProperty [r info ext_storage] ext_storage_$field]
-    }
-
     test {a failed delete of an expired key on flash still removes the key} {
         r debug set-active-expire 0
         r set k [string repeat x 1000] PX 300
@@ -168,8 +219,14 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule "$h
 # Invariant under test: a module subscribed to key events gets the unlink event
 # for an expired key in memory, and none for an expired key on flash, whose
 # value isn't in memory.
-start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $hooks ext-storage-enabled yes ext-storage-engine mock]] {
-    test {a key on flash expires with a key event module loaded} {
+foreach {engine module} $storage_engines {
+set overrides [list ext-storage-enabled yes ext-storage-engine $engine]
+if {$module ne {}} {
+    lappend overrides loadmodule $module
+}
+start_server [list tags {"modules" "ext-storage"} overrides $overrides] {
+    test "$engine: a key on flash expires with a key event module loaded" {
+        r module load $hooks
         r set k [string repeat x 1000] PX 1000
         r set mem [string repeat x 1000] PX 1000
         r debug ext-storage spill k
@@ -184,4 +241,5 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $ho
         assert_equal 1 [r hooks.event_count key-info-mem]
         assert_equal 0 [r hooks.event_count key-info-k]
     } {} {needs:debug}
+}
 }

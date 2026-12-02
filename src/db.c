@@ -485,11 +485,12 @@ robj *dbRandomKey(serverDb *db) {
             keyStatus status = expireIfNeededWithDictIndex(db, keyobj, valkey, 0, randomDictIndex);
             if (status != KEY_VALID) {
                 decrRefCount(keyobj);
-                /* A key on flash can't be deleted at once. Give up after some
-                 * tries if every key is like that.
+                /* KEY_EXPIRED here means a key on flash whose delete can't
+                 * finish inside this command. Each such pick counts against
+                 * maxtries, so a db full of them can't loop forever.
                  * TODO(RANDOMKEY on flash issue not filed yet): this nil can
-                 * come back while expired keys on flash are still in the db. */
-                if (status == KEY_EXPIRED && allvolatile && !keeps_expired && --maxtries == 0) return NULL;
+                 * come back while other keys are still in the db. */
+                if (status == KEY_EXPIRED && !keeps_expired && --maxtries == 0) return NULL;
                 continue; /* search for another key. This expired. */
             }
         }
@@ -1882,6 +1883,8 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
+    /* Deletes in flight hold entries of the tables that are about to be freed. */
+    extStorageDrain();
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
