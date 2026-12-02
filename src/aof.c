@@ -29,6 +29,7 @@
 
 #include "entry.h"
 #include "expire.h"
+#include "ext_storage.h"
 #include "listpack.h"
 #include "sds.h"
 #include "server.h"
@@ -2384,6 +2385,9 @@ int rewriteObjectRio(rio *aof, robj *o, int db_num) {
     sds keystr;
     robj key;
     long long expiretime;
+
+    /* TODO(#64): a value that isn't only in memory can't be rewritten yet. */
+    serverAssert(extStorageIsMemoryOnly(o));
 
     keystr = objectGetKey(o);
     initStaticStringObject(key, keystr);
