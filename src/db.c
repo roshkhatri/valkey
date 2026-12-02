@@ -51,7 +51,6 @@
  *----------------------------------------------------------------------------*/
 
 static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val, int flags, int dict_index);
-static keyStatus expireIfNeeded(serverDb *db, robj *key, robj *val, int flags);
 static int keyIsExpiredWithDictIndex(serverDb *db, robj *key, int dict_index);
 static int objectIsExpired(robj *val);
 static void dbSetValue(serverDb *db, robj *key, robj **valref, int overwrite, void **oldref);
@@ -471,7 +470,8 @@ robj *dbRandomKey(serverDb *db) {
         sds key = objectGetKey(valkey);
         robj *keyobj = createStringObject(key, sdslen(key));
         if (objectIsExpired(valkey)) {
-            if (allvolatile && (server.primary_host || server.import_mode || isPausedActions(PAUSE_ACTION_EXPIRE)) && --maxtries == 0) {
+            int keeps_expired = server.primary_host || server.import_mode || isPausedActions(PAUSE_ACTION_EXPIRE);
+            if (allvolatile && keeps_expired && --maxtries == 0) {
                 /* If the DB is composed only of keys with an expire set,
                  * it could happen that all the keys are already logically
                  * expired in the replica, so the function cannot stop because
@@ -482,8 +482,15 @@ robj *dbRandomKey(serverDb *db) {
                  * return a key name that may be already expired. */
                 return keyobj;
             }
-            if (expireIfNeededWithDictIndex(db, keyobj, valkey, 0, randomDictIndex) != KEY_VALID) {
+            keyStatus status = expireIfNeededWithDictIndex(db, keyobj, valkey, 0, randomDictIndex);
+            if (status != KEY_VALID) {
                 decrRefCount(keyobj);
+                /* KEY_EXPIRED here means a key on flash whose delete can't
+                 * finish inside this command. Each such pick counts against
+                 * maxtries, so a db full of them can't loop forever.
+                 * TODO(RANDOMKEY on flash issue not filed yet): this nil can
+                 * come back while other keys are still in the db. */
+                if (status == KEY_EXPIRED && !keeps_expired && --maxtries == 0) return NULL;
                 continue; /* search for another key. This expired. */
             }
         }
@@ -495,6 +502,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
     hashtablePosition pos;
     void **ref = kvstoreHashtableTwoPhasePopFindRef(db->keys, dict_index, objectGetVal(key), &pos);
     if (ref != NULL) {
+        /* TODO(#64): a key on flash has no value to serialize for an active iterator. */
         bgIteration_keyDelete(db->id, (sds)objectGetVal(key));
         hotkeysRecordDelete(key, db->id, flags);
 
@@ -502,8 +510,9 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* VM_StringDMA may call dbUnshareStringValue which may free val, so we
          * need to incr to retain val */
         incrRefCount(val);
-        /* Tells the module that the key has been unlinked from the database. */
-        moduleNotifyKeyUnlink(key, val, db->id, flags);
+        /* Tells the module that the key has been unlinked from the database.
+         * TODO(#81): modules miss the unlink event for keys on flash. */
+        if (extStorageIsMemoryOnly(val)) moduleNotifyKeyUnlink(key, val, db->id, flags);
         /* We want to try to unblock any module clients or clients using a blocking XREADGROUP */
         signalDeletedKeyAsReady(db, key, val->type);
         /* Match the incrRefCount above. */
@@ -526,7 +535,8 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
             dbUntrackKeyWithVolatileItems(db, val);
         }
 
-        if (async) {
+        /* A value on flash is NULL, so lazy free can't size it. */
+        if (async && extStorageIsMemoryOnly(val)) {
             freeObjAsync(key, val, db->id);
         } else {
             decrRefCount(val);
@@ -690,9 +700,10 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
 
-    /* The storage engine may still be reading values that are about to be freed.
+    /* The storage engine may still be reading values that are about to be
+     * freed, and deletes in flight still hold their keys.
      * TODO(#51): values on flash are not deleted from the storage engine. */
-    extStorageSpillDrain();
+    extStorageDrain();
 
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
@@ -1825,6 +1836,8 @@ static void copyDbExpiry(serverDb *target, const serverDb *source) {
 int dbSwapDatabases(int id1, int id2) {
     if (id1 < 0 || id1 >= server.dbnum || id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
+    /* A delete in flight finds its key by db id, so it has to finish first. */
+    extStorageDrain();
     serverDb *db1 = createDatabaseIfNeeded(id1);
     serverDb *db2 = createDatabaseIfNeeded(id2);
     serverDb aux = *db1;
@@ -1870,6 +1883,8 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
+    /* Deletes in flight hold entries of the tables that are about to be freed. */
+    extStorageDrain();
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
@@ -2226,6 +2241,9 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
     else if (policy == POLICY_KEEP_EXPIRED) /* Treat expired keys as invalid, but do not delete them. */
         return KEY_EXPIRED;
 
+    /* A key on flash leaves once its record is deleted from the storage engine. */
+    if (extStorageTryExpire(db, key, val) != EXT_STORAGE_EXPIRE_NOW) return KEY_EXPIRED;
+
     /* The key needs to be converted from static to heap before deleted */
     int static_key = key->refcount == OBJ_STATIC_REFCOUNT;
     if (static_key) {
@@ -2273,7 +2291,7 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
  * The return value of the function is KEY_VALID if the key is still valid.
  * The function returns KEY_EXPIRED if the key is expired BUT not deleted,
  * or returns KEY_DELETED if the key is expired and deleted. */
-static keyStatus expireIfNeeded(serverDb *db, robj *key, robj *val, int flags) {
+keyStatus expireIfNeeded(serverDb *db, robj *key, robj *val, int flags) {
     if (val != NULL && !objectIsExpired(val)) return KEY_VALID; /* shortcut */
     int dict_index = getKVStoreIndexForKey(objectGetVal(key));
     return expireIfNeededWithDictIndex(db, key, val, flags, dict_index);

@@ -205,7 +205,11 @@ typedef struct storageEngine {
      * after the call returns. The entry is not modified or freed until its
      * completion is polled. A get consumes the record, so a second get of the
      * same key reports STORAGE_NOT_FOUND until it is put again. A delete
-     * completes with STORAGE_OK whether or not a record existed. */
+     * completes with STORAGE_OK whether or not a record existed.
+     * A delete is sent only after the put of the same key completed. Its
+     * entry has no value and the storage engine must not read it, while the
+     * valkey server may update the entry header. A failed delete may leave the
+     * record, and a later put of the same key replaces it. */
     storageStatus (*put_async)(uint32_t db_id, const char *key, size_t key_len, const valkeyObject *entry, storageRequestContext *request);
     storageStatus (*get_async)(uint32_t db_id, const char *key, size_t key_len, storageRequestContext *request);
     storageStatus (*del_async)(uint32_t db_id, const char *key, size_t key_len, storageRequestContext *request);

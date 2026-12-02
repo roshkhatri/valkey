@@ -1307,19 +1307,25 @@ TEST_F(SpillSelectTest, SkipsModuleKeys) {
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), candidate);
 }
 
-/* Expiry deletes keys without checking where their values are, so a key with a
- * TTL is never spilled, expired or not, however cold it is. */
-TEST_F(SpillSelectTest, SkipsKeysWithATtl) {
+/* Expiry deletes the record of a key on flash, so a primary spills keys with a
+ * TTL. A replica keeps them in memory. */
+TEST_F(SpillSelectTest, SpillsKeysWithATtlOnlyOnAPrimary) {
     usePolicy(MAXMEMORY_ALLKEYS_LRU);
     server.maxmemory_samples = 64; /* sample every key in one pass */
     server.cmd_time_snapshot = mstime();
     objectSetLRUOrLFU(addRawKeyWithExpire("expired", server.cmd_time_snapshot - 1000), -1, 5000);
-    objectSetLRUOrLFU(addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000), -1, 4000);
+    robj *live = addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000);
+    objectSetLRUOrLFU(live, -1, 4000);
     robj *no_ttl = addRawKey("no_ttl");
     objectSetLRUOrLFU(no_ttl, -1, 10);
 
     int dbid = -1;
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), live);
+
+    char host[] = "replica-of";
+    server.primary_host = host;
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), no_ttl);
+    server.primary_host = NULL;
 }
 
 /* Field expiry reads and changes the hash's value, so it has to stay in DRAM. */
@@ -2409,6 +2415,16 @@ class FetchCompletionTest : public SpillSelectTest {
         ASSERT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_FLASH);
     }
 
+    /* Spills a key with a TTL, then moves the clock past the TTL, since an
+     * expired key is not spilled. */
+    robj *addExpiredFlashKey(const char *name) {
+        server.cmd_time_snapshot = mstime();
+        robj *entry = addRawKeyWithExpire(name, server.cmd_time_snapshot + 1000);
+        spill(entry);
+        server.cmd_time_snapshot += 2000;
+        return entry;
+    }
+
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry, int dbid = 0) {
         sds key = objectGetKey(entry);
@@ -2417,11 +2433,16 @@ class FetchCompletionTest : public SpillSelectTest {
         decrRefCount(k); /* the fetch holds the entry, not this key */
     }
 
-    /* Queues deletes until the engine refuses one, so the next request gets
-     * STORAGE_WOULDBLOCK. Their completions are harmless for extStorageDeinit. */
+    /* Queues spills until the storage engine refuses one, so the next request
+     * gets STORAGE_WOULDBLOCK. Their completions are handled as usual. */
     void fillEngineQueue() {
+        char name[32];
         storageStatus st;
-        while ((st = engine->del_async(0, "filler", 6, nullptr)) == STORAGE_OK);
+        int i = 0;
+        do {
+            snprintf(name, sizeof(name), "filler:%d", i++);
+            st = extStorageSpillItem(0, addRawKey(name));
+        } while (st == STORAGE_OK);
         ASSERT_EQ(st, STORAGE_WOULDBLOCK);
     }
 
@@ -2431,7 +2452,6 @@ class FetchCompletionTest : public SpillSelectTest {
         storageCompletion comp;
         while (engine->poll_completions(&comp, 1) == 1) {
             if (comp.value) decrRefCount((robj *)comp.value);
-            if (!comp.request) continue;               /* a filler delete */
             decrRefCount((robj *)comp.request->entry); /* the fetch's reference on the entry */
             zfree(comp.request);
         }
@@ -3054,7 +3074,7 @@ TEST_F(BlockClientTest, DeferredFetchesRunBeforeSpills) {
     waitForFetches(c);
     EXPECT_FALSE(isBlocked(c));
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
-    extStorageSpillDrain();
+    extStorageDrain();
 }
 
 /* Deferred fetches go in by age, and only as far as the free slots reach. The
@@ -3147,6 +3167,163 @@ TEST_F(BlockClientTest, ADeferredFetchInAnotherDbRunsAgainstThatDb) {
     EXPECT_EQ(getStorageState(b1), STORAGE_STATE_ONLY_MEMORY);
     EXPECT_EQ(numFetched(), 1u);
 
+    drainPool();
+    kvstoreRelease(server.db[1]->expires);
+    kvstoreRelease(server.db[1]->keys);
+    zfree(server.db[1]);
+    server.dbnum = 1;
+}
+
+/* An expired key on flash has its record deleted instead of fetched. The
+ * command waits for the delete, then finds no key. */
+TEST_F(BlockClientTest, AnExpiredKeyOnFlashIsDeletedInsteadOfFetched) {
+    robj *entry = addExpiredFlashKey("a");
+    client *c = makeClient("get a");
+
+    EXPECT_TRUE(extStorageBlockClientIfRequired(c));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_PENDING_DELETION);
+    EXPECT_EQ(numFetching(), 0u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+
+    startKeyDeletes();
+    for (int i = 0; i < 16 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
+        extStorageBeforeSleep();
+    }
+    endKeyDeletes();
+    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_FALSE(isBlocked(c));
+    sds name = sdsnew("a");
+    EXPECT_EQ(dbFind(server.db[0], name), nullptr);
+    sdsfree(name);
+    EXPECT_EQ(infoField("ext_storage_total_num_keys_expired_on_storage:"), 1u);
+    EXPECT_EQ(numFetched(), 0u);
+}
+
+/* The delete doesn't wait for room. With a full queue the key stays on flash
+ * and the command's fetch waits for a slot as for any other key. */
+TEST_F(BlockClientTest, AnExpiredKeyOnFlashIsFetchedWhenTheEngineQueueIsFull) {
+    robj *entry = addExpiredFlashKey("a");
+    client *c = makeClient("get a");
+    fillEngineQueue();
+
+    EXPECT_TRUE(extStorageBlockClientIfRequired(c));
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_queue_full:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(numDeferred(), 1u);
+
+    waitForFetches(c);
+    EXPECT_FALSE(isBlocked(c));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_MEMORY);
+}
+
+/* A key whose fetch waits for a queue slot can have its delete started
+ * meanwhile. The waiting fetch is then dropped, and the key is deleted. */
+TEST_F(BlockClientTest, AnExpiredKeyWithADeferredFetchIsDeletedNotFetched) {
+    robj *entry = addExpiredFlashKey("a");
+    client *c = makeClient("get a");
+    fillEngineQueue();
+    EXPECT_TRUE(extStorageBlockClientIfRequired(c));
+    EXPECT_EQ(numDeferred(), 1u);
+
+    /* One request run by hand frees one slot, which the delete takes. */
+    debugExtStorage("pause-foreground", "1");
+    ASSERT_EQ(storageMockRunIo(1), 1);
+    robj *key = createStringObject("a", 1);
+    EXPECT_EQ(extStorageTryExpire(server.db[0], key, entry), EXT_STORAGE_EXPIRE_DELETING);
+    decrRefCount(key);
+    /* The paused foreground handles no completion, so the pass finds the
+     * waiting fetch while its key is pending deletion. */
+    extStorageBeforeSleep();
+    EXPECT_EQ(numDeferred(), 0u);
+    debugExtStorage("pause-foreground", "0");
+
+    startKeyDeletes();
+    for (int i = 0; i < 32 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
+        extStorageBeforeSleep();
+    }
+    endKeyDeletes();
+    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(numDeferred(), 0u);
+    EXPECT_EQ(numFetched(), 0u);
+    EXPECT_FALSE(isBlocked(c));
+    sds name = sdsnew("a");
+    EXPECT_EQ(dbFind(server.db[0], name), nullptr);
+    sdsfree(name);
+}
+
+/* Runs the expiry hook on 'entry' and returns its result. */
+static extStorageExpireResult tryExpire(robj *entry) {
+    return extStorageTryExpire(server.db[0], NULL, entry);
+}
+
+/* Only a key on flash starts a delete. Every other state is NOW or LATER, and
+ * a key in transit or a full queue is counted. */
+TEST_F(BlockClientTest, TheExpiryHookStartsADeleteOnlyForAKeyOnFlash) {
+    startKeyDeletes(); /* the spills below also handle the delete's completion */
+    robj *in_memory = addRawKeyWithExpire("in_memory", -1);
+    EXPECT_EQ(tryExpire(in_memory), EXT_STORAGE_EXPIRE_NOW);
+    robj *missing = createStringObject("missing", 7);
+    EXPECT_EQ(extStorageTryExpire(server.db[0], missing, NULL), EXT_STORAGE_EXPIRE_NOW);
+    decrRefCount(missing);
+
+    robj *on_flash = addExpiredFlashKey("on_flash");
+    EXPECT_EQ(tryExpire(on_flash), EXT_STORAGE_EXPIRE_DELETING);
+    EXPECT_EQ(getStorageState(on_flash), STORAGE_STATE_PENDING_DELETION);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+    /* A pending key starts no second delete, so active expiry doesn't count it again. */
+    EXPECT_EQ(tryExpire(on_flash), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_in_transit:"), 0u);
+
+    robj *spilling = addRawKey("spilling");
+    ASSERT_EQ(extStorageSpillItem(0, spilling), STORAGE_OK);
+    EXPECT_EQ(tryExpire(spilling), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_in_transit:"), 1u);
+
+    robj *fetching = addRawKey("fetching");
+    spill(fetching);
+    startFetch(fetching);
+    ASSERT_EQ(getStorageState(fetching), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(tryExpire(fetching), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_in_transit:"), 2u);
+
+    robj *queued = addRawKey("queued");
+    spill(queued);
+    fillEngineQueue();
+    EXPECT_EQ(tryExpire(queued), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(getStorageState(queued), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_queue_full:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_total_num_deletes_refused:"), 0u);
+
+    for (int i = 0; i < 32 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
+        extStorageBeforeSleep();
+    }
+    endKeyDeletes();
+    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+
+    extStorageDeinit();
+    EXPECT_EQ(tryExpire(queued), EXT_STORAGE_EXPIRE_NOW);
+}
+
+/* A delete the storage engine refuses changes nothing and is counted. The mock
+ * refuses a db it wasn't opened with. */
+TEST_F(BlockClientTest, ARefusedDeleteLeavesTheKeyOnFlash) {
+    server.dbnum = 2;
+    server.db = (serverDb **)zrealloc(server.db, sizeof(serverDb *) * 2);
+    server.db[1] = (serverDb *)zcalloc(sizeof(serverDb));
+    server.db[1]->id = 1;
+    server.db[1]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
+    server.db[1]->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, 0);
+    robj *entry = addKeyTo(server.db[1], 0, "b", rawValue(), -1);
+    /* Only the header is read, so the state alone puts the key on flash here. */
+    setStorageState(entry, STORAGE_STATE_ONLY_FLASH);
+
+    EXPECT_EQ(extStorageTryExpire(server.db[1], NULL, entry), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(infoField("ext_storage_total_num_deletes_refused:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+
+    setStorageState(entry, STORAGE_STATE_ONLY_MEMORY);
     drainPool();
     kvstoreRelease(server.db[1]->expires);
     kvstoreRelease(server.db[1]->keys);

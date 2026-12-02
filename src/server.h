@@ -889,6 +889,7 @@ typedef enum {
     STORAGE_STATE_COPYING_TO_FLASH = 1,  /* Spill in flight, value still in memory */
     STORAGE_STATE_ONLY_FLASH = 2,        /* Value on flash only */
     STORAGE_STATE_COPYING_TO_MEMORY = 3, /* Fetch in flight from flash */
+    STORAGE_STATE_PENDING_DELETION = 4,  /* Logically gone, flash record being deleted */
     STORAGE_STATE_NUM_STATES
 } storageState;
 
@@ -4005,6 +4006,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot);
 int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields[], int slot);
 size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long max_entries, int didx);
 int keyIsExpired(serverDb *db, robj *key);
+keyStatus expireIfNeeded(serverDb *db, robj *key, robj *val, int flags);
 long long getExpire(serverDb *db, robj *key);
 robj *setExpire(client *c, serverDb *db, robj *key, long long when);
 int checkAlreadyExpired(mstime_t when);
