@@ -1307,19 +1307,25 @@ TEST_F(SpillSelectTest, SkipsModuleKeys) {
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), candidate);
 }
 
-/* Expiry deletes keys without checking where their values are, so a key with a
- * TTL is never spilled, expired or not, however cold it is. */
-TEST_F(SpillSelectTest, SkipsKeysWithATtl) {
+/* Expiry deletes the record of a key on flash, so a primary spills keys with a
+ * TTL. A replica keeps them in memory. */
+TEST_F(SpillSelectTest, SpillsKeysWithATtlOnlyOnAPrimary) {
     usePolicy(MAXMEMORY_ALLKEYS_LRU);
     server.maxmemory_samples = 64; /* sample every key in one pass */
     server.cmd_time_snapshot = mstime();
     objectSetLRUOrLFU(addRawKeyWithExpire("expired", server.cmd_time_snapshot - 1000), -1, 5000);
-    objectSetLRUOrLFU(addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000), -1, 4000);
+    robj *live = addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000);
+    objectSetLRUOrLFU(live, -1, 4000);
     robj *no_ttl = addRawKey("no_ttl");
     objectSetLRUOrLFU(no_ttl, -1, 10);
 
     int dbid = -1;
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), live);
+
+    char host[] = "replica-of";
+    server.primary_host = host;
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), no_ttl);
+    server.primary_host = NULL;
 }
 
 /* Field expiry reads and changes the hash's value, so it has to stay in DRAM. */
@@ -2409,6 +2415,16 @@ class FetchCompletionTest : public SpillSelectTest {
         ASSERT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_FLASH);
     }
 
+    /* Spills a key with a TTL, then moves the clock past the TTL, since an
+     * expired key is not spilled. */
+    robj *addExpiredFlashKey(const char *name) {
+        server.cmd_time_snapshot = mstime();
+        robj *entry = addRawKeyWithExpire(name, server.cmd_time_snapshot + 1000);
+        spill(entry);
+        server.cmd_time_snapshot += 2000;
+        return entry;
+    }
+
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry, int dbid = 0) {
         sds key = objectGetKey(entry);
@@ -3191,6 +3207,60 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchDropsTheFetch) {
     EXPECT_EQ(numFetched(), 0u);
     raxFree(server.clients_index);
     server.clients_index = NULL;
+}
+
+/* Runs the expiry hook on 'entry' and returns its result. */
+static extStorageExpireResult tryExpire(robj *entry) {
+    return extStorageTryExpire(server.db[0], NULL, entry);
+}
+
+/* Only a key on flash starts a delete. Every other state is NOW or LATER, and
+ * a key in transit or a full queue is counted. */
+TEST_F(BlockClientTest, TheExpiryHookStartsADeleteOnlyForAKeyOnFlash) {
+    startKeyDeletes(); /* the spills below also handle the delete's completion */
+    robj *in_memory = addRawKeyWithExpire("in_memory", -1);
+    EXPECT_EQ(tryExpire(in_memory), EXT_STORAGE_EXPIRE_NOW);
+    robj *missing = createStringObject("missing", 7);
+    EXPECT_EQ(extStorageTryExpire(server.db[0], missing, NULL), EXT_STORAGE_EXPIRE_NOW);
+    decrRefCount(missing);
+
+    robj *on_flash = addExpiredFlashKey("on_flash");
+    EXPECT_EQ(tryExpire(on_flash), EXT_STORAGE_EXPIRE_DELETING);
+    EXPECT_EQ(getStorageState(on_flash), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+    /* A key with a delete in flight starts no second one, so active expiry
+     * doesn't count it again. */
+    EXPECT_EQ(tryExpire(on_flash), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_in_transit:"), 1u);
+
+    robj *spilling = addRawKey("spilling");
+    ASSERT_EQ(extStorageSpillItem(0, spilling), STORAGE_OK);
+    EXPECT_EQ(tryExpire(spilling), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_in_transit:"), 2u);
+
+    robj *fetching = addRawKey("fetching");
+    spill(fetching);
+    startFetch(fetching);
+    ASSERT_EQ(getStorageState(fetching), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(tryExpire(fetching), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_in_transit:"), 3u);
+
+    robj *queued = addRawKey("queued");
+    spill(queued);
+    fillEngineQueue();
+    EXPECT_EQ(tryExpire(queued), EXT_STORAGE_EXPIRE_LATER);
+    EXPECT_EQ(getStorageState(queued), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(infoField("ext_storage_total_num_expiry_skipped_queue_full:"), 1u);
+
+    for (int i = 0; i < 32 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
+        extStorageBeforeSleep();
+    }
+    endKeyDeletes();
+    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+
+    extStorageDeinit();
+    EXPECT_EQ(tryExpire(queued), EXT_STORAGE_EXPIRE_NOW);
 }
 
 /* ---------------------------------------------------------------------------
