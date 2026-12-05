@@ -2417,11 +2417,16 @@ class FetchCompletionTest : public SpillSelectTest {
         decrRefCount(k); /* the fetch holds the entry, not this key */
     }
 
-    /* Queues deletes until the engine refuses one, so the next request gets
-     * STORAGE_WOULDBLOCK. Their completions are harmless for extStorageDeinit. */
+    /* Queues spills until the storage engine refuses one, so the next request
+     * gets STORAGE_WOULDBLOCK. Their completions are handled as usual. */
     void fillEngineQueue() {
+        char name[32];
         storageStatus st;
-        while ((st = engine->del_async(0, "filler", 6, nullptr)) == STORAGE_OK);
+        int i = 0;
+        do {
+            snprintf(name, sizeof(name), "filler:%d", i++);
+            st = extStorageSpillItem(0, addRawKey(name));
+        } while (st == STORAGE_OK);
         ASSERT_EQ(st, STORAGE_WOULDBLOCK);
     }
 
@@ -3054,7 +3059,7 @@ TEST_F(BlockClientTest, DeferredFetchesRunBeforeSpills) {
     waitForFetches(c);
     EXPECT_FALSE(isBlocked(c));
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
-    extStorageSpillDrain();
+    extStorageDrain();
 }
 
 /* Deferred fetches go in by age, and only as far as the free slots reach. The
@@ -3154,6 +3159,148 @@ TEST_F(BlockClientTest, ADeferredFetchInAnotherDbRunsAgainstThatDb) {
     server.dbnum = 1;
 }
 
+TEST_F(BlockClientTest, DeletingAKeyWithADeferredFetchWakesItsReaderImmediately) {
+    addFlashKey("a");
+    client *get = makeClient("get a");
+    fillEngineQueue();
+    ASSERT_TRUE(extStorageBlockClientIfRequired(get));
+    EXPECT_EQ(numDeferred(), 1u);
+
+    client *del = makeClient("del a");
+    ASSERT_FALSE(extStorageBlockClientIfRequired(del));
+    ASSERT_EQ(dbSyncDelete(del->db, del->argv[1]), 1);
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_FALSE(isBlocked(get));
+    EXPECT_TRUE(get->flag.unblocked);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+
+    /* Free exactly one slot. It belongs to the old delete. */
+    robj *replacement = addRawKey("a");
+    debugExtStorage("pause-foreground", "1");
+    ASSERT_EQ(storageMockRunIo(1), 1);
+    EXPECT_EQ(extStorageSpillItem(0, replacement), STORAGE_WOULDBLOCK);
+    extStorageBeforeSleep();
+    EXPECT_EQ(numDeferred(), 0u);
+    EXPECT_EQ(numFetching(), 0u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+    debugExtStorage("pause-foreground", "0");
+    extStorageDrain();
+
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+    EXPECT_EQ(numFetched(), 0u);
+    spill(replacement);
+}
+
+TEST_F(BlockClientTest, CancelingAMultikeyDeleteWhileASpillIsInFlightPreservesBothKeys) {
+    robj *a = addFlashKey("a");
+    robj *b = addRawKey("b");
+    ASSERT_EQ(extStorageSpillItem(0, b), STORAGE_OK);
+    client *del = makeClient("del a b");
+    ASSERT_TRUE(extStorageBlockClientIfRequired(del));
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+
+    unblockClient(del, 0); /* The client disconnects before DEL can run. */
+    extStorageBeforeSleep();
+    ASSERT_EQ(getStorageState(a), STORAGE_STATE_ONLY_FLASH);
+    ASSERT_EQ(getStorageState(b), STORAGE_STATE_ONLY_FLASH);
+    startFetch(a);
+    startFetch(b);
+    extStorageBeforeSleep();
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_EQ(getStorageState(b), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 0u);
+}
+
+TEST_F(BlockClientTest, ReplicatedDeletesWaitForInflightTransfersWithoutFetchingFlashOnlyKeys) {
+    startKeyDeletes();
+    const char *commands[] = {"del cold spilling fetching", "unlink cold spilling fetching"};
+    for (const char *command : commands) {
+        addFlashKey("cold");
+        robj *fetching = addFlashKey("fetching");
+        robj *spilling = addRawKey("spilling");
+        startFetch(fetching);
+        ASSERT_EQ(extStorageSpillItem(0, spilling), STORAGE_OK);
+
+        client *primary = makeClient(command);
+        primary->flag.primary = 1;
+        ASSERT_TRUE(extStorageBlockClientIfRequired(primary));
+        EXPECT_TRUE(isBlocked(primary));
+        EXPECT_EQ(dictSize(primary->bstate->keys), 2u);
+        EXPECT_EQ(numFetching(), 1u);
+
+        extStorageBeforeSleep();
+        ASSERT_FALSE(isBlocked(primary));
+        ASSERT_TRUE(primary->flag.unblocked);
+        resume(primary);
+        ASSERT_FALSE(extStorageBlockClientIfRequired(primary));
+        EXPECT_EQ(getStorageState(fetching), STORAGE_STATE_ONLY_MEMORY);
+        EXPECT_EQ(getStorageState(spilling), STORAGE_STATE_ONLY_FLASH);
+        EXPECT_EQ(numFetching(), 0u);
+        for (int i = 1; i < primary->argc; i++) ASSERT_EQ(dbSyncDelete(primary->db, primary->argv[i]), 1);
+        EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 2u);
+        extStorageDrain();
+    }
+    endKeyDeletes();
+}
+
+TEST_F(BlockClientTest, ADeleteBurstLeavesRoomForAnUnrelatedFetch) {
+    const int delete_count = 192;
+    robj *keys[delete_count];
+    for (int i = 0; i < delete_count; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "cold:%d", i);
+        robj *entry = addFlashKey(name);
+        keys[i] = createStringObject(name, sdslen(objectGetKey(entry)));
+    }
+    robj *reader = addFlashKey("reader");
+    for (int i = 0; i < delete_count; i++) {
+        ASSERT_EQ(dbSyncDelete(server.db[0], keys[i]), 1);
+        decrRefCount(keys[i]);
+    }
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 64u);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), (uint64_t)delete_count);
+
+    startFetch(reader);
+    for (int i = 0; i < delete_count && !extStorageIsMemoryOnly(reader); i++) extStorageBeforeSleep();
+    EXPECT_EQ(getStorageState(reader), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_GT(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    extStorageDrain();
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), (uint64_t)delete_count);
+}
+
+TEST_F(BlockClientTest, DeferredFetchesAndDeletesTakeTurnsWhenOnlyOneSlotOpens) {
+    robj *read1 = addFlashKey("read1");
+    robj *read2 = addFlashKey("read2");
+    addFlashKey("del1");
+    addFlashKey("del2");
+    fillEngineQueue();
+    client *del = makeClient("del del1 del2");
+    ASSERT_EQ(dbSyncDelete(del->db, del->argv[1]), 1);
+    ASSERT_EQ(dbSyncDelete(del->db, del->argv[2]), 1);
+    startFetch(read1);
+    startFetch(read2);
+    ASSERT_EQ(numDeferred(), 2u);
+    ASSERT_EQ(debugExtStorage("pause-foreground", "1"), "+OK\r\n");
+
+    ASSERT_EQ(storageMockRunIo(1), 1);
+    extStorageBeforeSleep();
+    EXPECT_EQ(getStorageState(read1), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(getStorageState(read2), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+
+    ASSERT_EQ(storageMockRunIo(1), 1);
+    extStorageBeforeSleep();
+    EXPECT_EQ(getStorageState(read2), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 1u);
+
+    ASSERT_EQ(storageMockRunIo(1), 1);
+    extStorageBeforeSleep();
+    EXPECT_EQ(getStorageState(read2), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(numDeferred(), 0u);
+}
+
 /* ---------------------------------------------------------------------------
  * DEBUG EXT-STORAGE SPILL on keys in flight
  * ---------------------------------------------------------------------------*/
@@ -3193,7 +3340,48 @@ class DebugSpillTest : public BlockClientTest {
         sdsfree(cmdline);
         return reply;
     }
+
+    void checkReplacementAfterDelete(const char *cmdline, bool full_queue) {
+        startKeyDeletes();
+        addFlashKey("key");
+        if (full_queue) fillEngineQueue();
+        client *del = makeClient(cmdline);
+        ASSERT_FALSE(extStorageBlockClientIfRequired(del));
+        sds reply = run(cmdline, del->cmd->proc);
+        EXPECT_STREQ(reply, ":1\r\n");
+        sdsfree(reply);
+        ASSERT_FALSE(keyExists("key"));
+        EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+        EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), full_queue ? 0u : 1u);
+
+        robj *replacement = addKey("key", createRawStringObject("new", 3));
+        reply = run("get key", getCommand);
+        EXPECT_STREQ(reply, "$3\r\nnew\r\n");
+        sdsfree(reply);
+        EXPECT_EQ(extStorageSpillItem(0, replacement), STORAGE_WOULDBLOCK);
+        extStorageDrain();
+        EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+        EXPECT_EQ(numFetched(), 0u);
+
+        spill(replacement);
+        startFetch(replacement);
+        extStorageBeforeSleep();
+        ASSERT_EQ(getStorageState(replacement), STORAGE_STATE_ONLY_MEMORY);
+        reply = run("get key", getCommand);
+        EXPECT_STREQ(reply, "$3\r\nnew\r\n");
+        sdsfree(reply);
+        EXPECT_EQ(numFetched(), 1u);
+        endKeyDeletes();
+    }
 };
+
+TEST_F(DebugSpillTest, DelCountsADuplicateOnceAndPreservesTheReplacement) {
+    checkReplacementAfterDelete("del key key", false);
+}
+
+TEST_F(DebugSpillTest, UnlinkCountsADuplicateOnceAndPreservesTheReplacementWithAFullQueue) {
+    checkReplacementAfterDelete("unlink key key", true);
+}
 
 TEST_F(DebugSpillTest, LeavesAKeyBeingSpilledAsItIs) {
     robj *entry = addRawKey("key");

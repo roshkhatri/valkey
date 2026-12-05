@@ -68,6 +68,7 @@
 #include "commandlog.h"
 #include "latency.h"
 #include "monotonic.h"
+#include "ext_storage.h"
 #include "cluster_slot_stats.h"
 #include "module.h"
 
@@ -105,8 +106,12 @@ void freeClientBlockingState(client *c) {
  * flag is set client query buffer is not longer processed, but accumulated,
  * and will be processed when the client is unblocked. */
 void blockClient(client *c, int btype) {
-    /* Replicated clients should never be blocked unless pause or module */
-    serverAssert(!(isReplicatedClient(c) && btype != BLOCKED_MODULE && btype != BLOCKED_POSTPONE));
+    /* Like a postponed command, a replicated DEL/UNLINK waiting for an
+     * in-flight transfer is retried before its replication offset advances. */
+    if (isReplicatedClient(c)) {
+        serverAssert(btype == BLOCKED_MODULE || btype == BLOCKED_POSTPONE ||
+                     (btype == BLOCKED_INUSE && extStorageIsActive() && extStorageIsStandaloneDelete(c)));
+    }
 
     initClientBlockingState(c);
 
