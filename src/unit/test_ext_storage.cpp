@@ -2927,14 +2927,14 @@ TEST_F(BlockClientTest, AFetchCompletesAfterItsClientIsFreed) {
 /* Clients block on the key name, whatever the db. A fetch of the same name in
  * another db wakes the client early, and the gate blocks it again. */
 TEST_F(BlockClientTest, AFetchInAnotherDbWakesTheClientToBlockAgain) {
+    /* Reopened so the storage engine accepts db 1. */
+    extStorageDeinit();
     server.dbnum = 2;
     server.db = (serverDb **)zrealloc(server.db, sizeof(serverDb *) * 2);
     server.db[1] = (serverDb *)zcalloc(sizeof(serverDb));
     server.db[1]->id = 1;
     server.db[1]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
     server.db[1]->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, 0);
-    /* Reopened so the storage engine accepts db 1. */
-    extStorageDeinit();
     extStorageInit();
 
     robj *a0 = addFlashKey("a");
@@ -3128,14 +3128,14 @@ TEST_F(BlockClientTest, OldestDeferredFetchAgeFollowsTheList) {
 
 /* The retry looks the key up in the db the fetch was deferred for. */
 TEST_F(BlockClientTest, ADeferredFetchInAnotherDbRunsAgainstThatDb) {
+    /* Reopened so the storage engine accepts db 1. */
+    extStorageDeinit();
     server.dbnum = 2;
     server.db = (serverDb **)zrealloc(server.db, sizeof(serverDb *) * 2);
     server.db[1] = (serverDb *)zcalloc(sizeof(serverDb));
     server.db[1]->id = 1;
     server.db[1]->keys = kvstoreCreate(&kvstoreKeysHashtableType, 0, 0);
     server.db[1]->expires = kvstoreCreate(&kvstoreExpiresHashtableType, 0, 0);
-    /* Reopened so the storage engine accepts db 1. */
-    extStorageDeinit();
     extStorageInit();
 
     robj *b1 = addKeyTo(server.db[1], 0, "b", rawValue(), -1);
@@ -3159,35 +3159,30 @@ TEST_F(BlockClientTest, ADeferredFetchInAnotherDbRunsAgainstThatDb) {
     server.dbnum = 1;
 }
 
-/* A DEL can start the delete of a key whose fetch waits for a queue slot. The
- * waiting fetch is then dropped, and the key waits for its DEL once the delete
- * finishes. */
+/* A DEL of a key whose fetch waits for a queue slot doesn't block. Removing
+ * the key submits its delete and drops the waiting fetch. */
 TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchDropsTheFetch) {
     server.clients_index = raxNew();
-    robj *a = addFlashKey("a");
+    addFlashKey("a");
     client *get = makeClient("get a");
     fillEngineQueue();
     EXPECT_TRUE(extStorageBlockClientIfRequired(get));
     EXPECT_EQ(numDeferred(), 1u);
 
-    /* One request run by hand frees one slot, which the delete takes. */
-    debugExtStorage("pause-foreground", "1");
-    ASSERT_EQ(storageMockRunIo(1), 1);
     client *del = makeClient("del a");
-    EXPECT_TRUE(extStorageBlockClientIfRequired(del));
-    EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
-    /* The paused foreground handles no completion, so the pass finds the
-     * waiting fetch while its delete is in flight. */
-    extStorageBeforeSleep();
-    EXPECT_EQ(numDeferred(), 0u);
-    debugExtStorage("pause-foreground", "0");
+    EXPECT_FALSE(extStorageBlockClientIfRequired(del));
+    robj *key = createStringObject("a", 1);
+    EXPECT_EQ(dbSyncDelete(server.db[0], key), 1);
+    EXPECT_EQ(dbFind(server.db[0], (sds)objectGetVal(key)), nullptr);
+    decrRefCount(key);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
 
-    for (int i = 0; i < 32 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
+    for (int i = 0; i < 64 && infoField("ext_storage_num_keys_pending_deletion:") > 0; i++) {
         extStorageBeforeSleep();
     }
-    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
-    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
-    EXPECT_EQ(getStorageState(a), STORAGE_STATE_PENDING_DELETION);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(numDeferred(), 0u);
     EXPECT_EQ(numFetched(), 0u);
     raxFree(server.clients_index);
     server.clients_index = NULL;

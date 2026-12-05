@@ -902,100 +902,79 @@ if {$tiering_built} {
             r config set notify-keyspace-events ""
         } {OK} {needs:debug needs:repl}
 
-        test "A DEL waits for its held delete, and a GET on the key waits for the DEL ($engine)" {
+        test "A DEL replies at once while its delete is held, and a GET on the key gets nil ($engine)" {
             r flushall
             r set k [string repeat x 1000]
             assert_equal OK [r debug ext-storage spill k]
             wait_for_flash k
             r debug ext-storage pause-background 1
-            set rd_del [valkey_deferring_client]
-            set rd_get [valkey_deferring_client]
-            $rd_del del k
-            wait_for_blocked_clients_count 1
-            $rd_get get k
-            wait_for_blocked_clients_count 2
-            assert_equal 1 [storage_info num_items_deleting_from_storage]
-            assert_equal 1 [r dbsize]
-            r debug ext-storage pause-background 0
-            wait_for_blocked_clients_count 0
-            assert_equal 1 [$rd_del read]
-            assert_equal {} [$rd_get read]
-            $rd_del close
-            $rd_get close
+            assert_equal 1 [r del k]
+            assert_equal {} [r get k]
             assert_equal 0 [r dbsize]
+            assert_equal 1 [storage_info num_items_deleting_from_storage]
+            assert_equal 1 [storage_info num_keys_pending_deletion]
+            r debug ext-storage pause-background 0
             wait_for_condition 100 50 {
                 [storage_info num_keys_pending_deletion] == 0
             } else {
-                fail_with_state "the key stayed PENDING_DELETION"
+                fail_with_state "the delete didn't finish"
             }
+            assert_equal 0 [storage_info num_items_deleting_from_storage]
         } {} {needs:debug}
 
-        test "A DEL client killed while its delete is held leaves no key behind ($engine)" {
+        # The new k can't spill until the old record is deleted, or the two
+        # requests on the same key could finish in either order.
+        test "A key set again while its old delete is held spills only after the delete ($engine)" {
             r flushall
             set repl [attach_to_replication_stream]
             r set k [string repeat x 1000]
             assert_equal OK [r debug ext-storage spill k]
             wait_for_flash k
             r debug ext-storage pause-background 1
-            set rd [valkey_deferring_client]
-            $rd client id
-            set id [$rd read]
-            $rd del k
-            wait_for_blocked_clients_count 1
-            # The client is freed once its delete finishes.
-            assert_equal 1 [r client kill id $id]
+            assert_equal 1 [r del k]
+            r set k [string repeat y 1000]
+            assert_error {*Spilling the key*failed*} {r debug ext-storage spill k}
+            assert_equal [string repeat y 1000] [r get k]
             r debug ext-storage pause-background 0
-            wait_for_blocked_clients_count 0
             wait_for_condition 100 50 {
-                [r dbsize] == 0
+                [storage_info num_keys_pending_deletion] == 0
             } else {
-                fail_with_state "the key stayed after its client was killed"
+                fail_with_state "the delete didn't finish"
             }
-            assert_equal 0 [storage_info num_keys_pending_deletion]
-            r set marker 1
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            assert_equal [string repeat y 1000] [r get k]
             assert_replication_stream $repl {
                 {select *}
                 {set k *}
                 {del k}
-                {set marker 1}
+                {set k *}
             }
             close_replication_stream $repl
         } {} {needs:debug needs:repl}
 
-        test "A killed DEL client's key waits for CLIENT PAUSE WRITE to end before its DEL goes out ($engine)" {
+        test "A delete that finishes during CLIENT PAUSE WRITE propagates nothing more ($engine)" {
             r flushall
             set repl [attach_to_replication_stream]
             r set k [string repeat x 1000]
             assert_equal OK [r debug ext-storage spill k]
             wait_for_flash k
             r debug ext-storage pause-background 1
-            set rd [valkey_deferring_client]
-            $rd client id
-            set id [$rd read]
-            $rd del k
-            wait_for_blocked_clients_count 1
-            assert_equal 1 [r client kill id $id]
+            assert_equal 1 [r del k]
             r client pause 10000 write
             if {[catch {
                 r debug ext-storage pause-background 0
                 wait_for_condition 100 50 {
-                    [storage_info num_items_deleting_from_storage] == 0
+                    [storage_info num_keys_pending_deletion] == 0
                 } else {
                     fail_with_state "the delete didn't finish"
                 }
-                wait_for_blocked_clients_count 0
-                assert_equal 1 [storage_info num_keys_pending_deletion]
-                assert_equal 1 [r dbsize]
+                assert_equal 0 [r dbsize]
             } err]} {
                 r client unpause
                 error $err
             }
             r client unpause
-            wait_for_condition 100 50 {
-                [r dbsize] == 0
-            } else {
-                fail_with_state "the key stayed after the pause"
-            }
             r set marker 1
             assert_replication_stream $repl {
                 {select *}
@@ -1006,7 +985,6 @@ if {$tiering_built} {
             close_replication_stream $repl
         } {} {needs:debug needs:repl}
 
-        # A command on k blocks while its delete waits, so dbsize checks it.
         test "A DEL on a full queue replies 1 with no fetch, and a GET behind it gets nil ($engine)" {
             r flushall
             r set k [string repeat x 1000]
@@ -1015,71 +993,62 @@ if {$tiering_built} {
             fill_storage_queue
             set fetched [storage_info total_num_items_fetched_from_storage]
             set size [r dbsize]
-            set rd_del [valkey_deferring_client]
-            set rd_get [valkey_deferring_client]
-            $rd_del del k
-            wait_for_blocked_clients_count 1
-            $rd_get get k
-            wait_for_blocked_clients_count 2
-            assert_equal $size [r dbsize]
-            r debug ext-storage pause-background 0
-            assert_equal 1 [$rd_del read]
-            assert_equal {} [$rd_get read]
-            $rd_del close
-            $rd_get close
+            assert_equal 1 [r del k]
+            assert_equal {} [r get k]
             assert_equal [expr {$size - 1}] [r dbsize]
+            assert_equal 1 [storage_info num_keys_pending_deletion]
+            r debug ext-storage pause-background 0
+            wait_for_condition 100 50 {
+                [storage_info num_keys_pending_deletion] == 0
+            } else {
+                fail_with_state "the waiting delete didn't run"
+            }
             assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
         } {} {needs:debug}
 
-        # A sync can't save keys on flash, so the del event shows the DEL.
-        test "A DEL client killed while its delete waits for a slot leaves no key behind ($engine)" {
+        test "A DEL on a full queue sends its del event before its delete runs ($engine)" {
             r flushall
             r config set notify-keyspace-events Eg
             r set k [string repeat x 1000]
             assert_equal OK [r debug ext-storage spill k]
             wait_for_flash k
             fill_storage_queue
-            set size [r dbsize]
             set rd_sub [valkey_deferring_client]
             $rd_sub psubscribe {__keyevent@*__:del}
             $rd_sub read
-            set rd [valkey_deferring_client]
-            $rd client id
-            set id [$rd read]
-            $rd del k
-            wait_for_blocked_clients_count 1
-            assert_equal 1 [r client kill id $id]
-            r debug ext-storage pause-background 0
-            wait_for_blocked_clients_count 0
-            wait_for_condition 100 50 {
-                [r dbsize] == $size - 1
-            } else {
-                fail_with_state "the key stayed after its client was killed"
-            }
+            assert_equal 1 [r del k]
             assert_match "pmessage * *:del k" [$rd_sub read]
+            assert_equal 1 [storage_info num_keys_pending_deletion]
+            r debug ext-storage pause-background 0
+            wait_for_condition 100 50 {
+                [storage_info num_keys_pending_deletion] == 0
+            } else {
+                fail_with_state "the waiting delete didn't run"
+            }
             $rd_sub close
             r config set notify-keyspace-events ""
         } {OK} {needs:debug}
 
-        # The DEL runs against its db index, so SWAPDB replies TRYAGAIN until it runs.
-        test "SWAPDB with a DEL waiting for a slot replies TRYAGAIN until the DEL runs ($engine)" {
+        test "SWAPDB with a delete waiting for a slot swaps at once ($engine)" {
             r flushall
             r set k [string repeat x 1000]
             assert_equal OK [r debug ext-storage spill k]
             wait_for_flash k
             fill_storage_queue
-            set rd [valkey_deferring_client]
-            $rd del k
-            wait_for_blocked_clients_count 1
-            assert_error {TRYAGAIN*} {r swapdb 9 8}
-            assert_equal 1 [$rd read]
-            $rd close
+            assert_equal 1 [r del k]
             assert_equal OK [r swapdb 9 8]
             assert_equal 0 [r exists k]
             r select 8
             assert_equal 0 [r exists k]
             r select 9
-        } {OK} {needs:debug}
+            assert_equal OK [r swapdb 9 8]
+            r debug ext-storage pause-background 0
+            wait_for_condition 100 50 {
+                [storage_info num_keys_pending_deletion] == 0
+            } else {
+                fail_with_state "the waiting delete didn't run"
+            }
+        } {} {needs:debug}
 
         # TODO(#45): a DEL in MULTI fetches, since the transaction may not run.
         test "A DEL in MULTI fetches the key ($engine)" {
@@ -1094,22 +1063,17 @@ if {$tiering_built} {
             assert_equal [expr {$fetched + 1}] [storage_info total_num_items_fetched_from_storage]
         } {} {needs:debug}
 
-        # The flush frees the key while its DEL waits. The DEL then finds no
-        # key, as when it runs after the flush.
+        # The flush waits for the held delete before it frees the db.
         foreach cmd {{flushall} {flushall async}} {
-            test "$cmd with a DEL waiting on its delete leaves no key behind ($engine)" {
+            test "$cmd with a delete held finishes the delete first ($engine)" {
                 r flushall
                 r set k [string repeat x 1000]
                 assert_equal OK [r debug ext-storage spill k]
                 wait_for_flash k
                 r debug ext-storage pause-background 1
-                set rd [valkey_deferring_client]
-                $rd del k
-                wait_for_blocked_clients_count 1
+                assert_equal 1 [r del k]
+                assert_equal 1 [storage_info num_items_deleting_from_storage]
                 r {*}$cmd
-                wait_for_blocked_clients_count 0
-                assert_equal 0 [$rd read]
-                $rd close
                 assert_equal 0 [storage_info background_paused]
                 assert_equal 0 [storage_info num_items_deleting_from_storage]
                 assert_equal 0 [storage_info num_keys_pending_deletion]
@@ -1225,9 +1189,7 @@ if {$tiering_built} {
             assert_equal OK [$replica debug ext-storage spill k]
             wait_for_flash k
             $replica debug ext-storage pause-background 1
-            set rd [valkey_deferring_client]
-            $rd del k
-            wait_for_blocked_clients_count 1
+            assert_equal 1 [$replica del k]
             assert_equal 1 [storage_info num_items_deleting_from_storage]
             $replica config set repl-diskless-load swapdb
             $primary config set repl-diskless-sync yes repl-diskless-sync-delay 0
@@ -1241,7 +1203,6 @@ if {$tiering_built} {
             assert_equal 0 [storage_info num_items_deleting_from_storage]
             assert_equal 0 [storage_info background_paused]
             assert_equal 1 [$replica get marker]
-            $rd close
             $replica config set repl-diskless-load disabled
             $replica replicaof no one
         } {OK} {needs:debug}
