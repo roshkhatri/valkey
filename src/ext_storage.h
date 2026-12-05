@@ -24,6 +24,12 @@ static inline bool extStorageThrottleBandIsValid(void) {
             server.ext_storage_throttle_start_percent < server.ext_storage_throttle_max_percent);
 }
 
+/* A standalone DEL or UNLINK can remove a flash-only entry without fetching
+ * its value. Queued commands follow the transaction admission path (#45). */
+static inline bool extStorageIsStandaloneDelete(const client *c) {
+    return !c->flag.multi && c->cmd && (c->cmd->proc == delCommand || c->cmd->proc == unlinkCommand);
+}
+
 #ifdef USE_EXT_STORAGE
 
 #include "storage/storage.h"
@@ -86,6 +92,8 @@ bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 /* Waits for every spill and delete in flight to finish. Any DEBUG pause is
  * lifted first. */
 void extStorageDrain(void);
+
+/* Releases the flash record of an entry removed from the keyspace. */
 void extStorageKeyRemoved(serverDb *db, robj *val);
 
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */

@@ -93,24 +93,29 @@ foreach {engine module} $storage_engines {
             assert_equal [string repeat h 1000] [r get held]
         } {} {needs:debug}
 
-        test "$engine: a DEL replies at once while its delete is held, and a GET gets nil" {
+        test "$engine: DEL removes the key before the engine's completion is polled" {
             r flushall
             r set k [string repeat x 1000]
             r debug ext-storage spill k
             wait_for_flash k
-            # The paused foreground holds the delete's completion.
             r debug ext-storage pause-foreground 1
-            assert_equal 1 [r del k]
+            set rd_del [valkey_deferring_client]
+            $rd_del del k
+            wait_for_condition 100 50 {
+                [r dbsize] == 0
+            } else {
+                fail "DEL waited for storage completion"
+            }
+            assert_equal 1 [ext_info num_items_deleting_from_storage]
+            assert_equal 1 [$rd_del read]
+            $rd_del close
             assert_equal {} [r get k]
-            assert_equal 0 [r dbsize]
-            assert_equal 1 [ext_info num_keys_pending_deletion]
             r debug ext-storage pause-foreground 0
             wait_for_condition 100 50 {
                 [ext_info num_keys_pending_deletion] == 0
             } else {
-                fail "the delete didn't finish"
+                fail "delete completion did not release the key name"
             }
-            assert_equal 0 [ext_info num_items_deleting_from_storage]
         } {} {needs:debug}
 
         if {$module ne {}} {

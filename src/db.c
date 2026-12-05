@@ -694,8 +694,8 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
 
-    /* The storage engine may still be reading values that are about to be
-     * freed, and deletes in flight still hold their keys.
+    /* Finish spills before handing their values to lazyfree and finish
+     * detached deletes before reusing storage keys in the flushed DB.
      * TODO(#51): values on flash are not deleted from the storage engine. */
     extStorageDrain();
 
@@ -1830,6 +1830,7 @@ static void copyDbExpiry(serverDb *target, const serverDb *source) {
 int dbSwapDatabases(int id1, int id2) {
     if (id1 < 0 || id1 >= server.dbnum || id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
+    extStorageDrain();
     serverDb *db1 = createDatabaseIfNeeded(id1);
     serverDb *db2 = createDatabaseIfNeeded(id2);
     serverDb aux = *db1;
@@ -1875,7 +1876,7 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
-    /* Deletes in flight hold entries of the tables that are about to be freed. */
+    /* Complete pending storage work before replacing the active databases. */
     extStorageDrain();
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
