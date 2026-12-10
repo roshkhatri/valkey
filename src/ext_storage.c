@@ -108,10 +108,10 @@ typedef struct extStorageContext {
     extStorageStats stats;
     spillAccount spill_account;
     /* Fetches and deletes refused for lack of a queue slot, in arrival order. */
-    list *deferred_fetches;
-    /* The fetches in deferred_fetches. */
+    list *deferred_requests;
+    /* The fetches in deferred_requests. */
     unsigned long num_fetches_waiting;
-    /* The deletes in deferred_fetches. */
+    /* The deletes in deferred_requests. */
     unsigned long num_deletes_waiting;
 } extStorageContext;
 
@@ -391,7 +391,7 @@ void extStorageInit(void) {
     ext_storage.is_background_paused = false;
     ext_storage.is_keep_awake_running = false;
     ext_storage.stats = (extStorageStats){0};
-    ext_storage.deferred_fetches = listCreate();
+    ext_storage.deferred_requests = listCreate();
     spillAccountReset();
 
     serverLog(LL_NOTICE, "Data tiering enabled. Storage engine \"%s\", capacity %llu bytes.", engine->name,
@@ -403,8 +403,8 @@ void extStorageInit(void) {
 
 static void spillComplete(const storageCompletion *comp);
 static void handleGetCompletion(const storageCompletion *completion);
-static void retryDeferredFetches(bool deletes_only);
-static void dropDeferredFetch(listNode *ln);
+static void retryDeferredRequests(bool deletes_only);
+static void dropDeferredRequest(listNode *ln);
 static storageStatus submitDelete(serverDb *db, robj *entry);
 static mstime_t oldestDeferredFetchMs(void);
 storageState getStorageState(const robj *o);
@@ -503,7 +503,7 @@ void extStorageBeforeSleep(void) {
     while (extStoragePollCompletions() == EXT_STORAGE_POLL_BATCH &&
            getMonotonicUs() - start < EXT_STORAGE_DRAIN_BUDGET_US) {
     }
-    retryDeferredFetches(false);
+    retryDeferredRequests(false);
     spillIfOverMaxmemory();
     debugServerAssert(ext_storage.is_keep_awake_running || !extStorageHasRequestsInFlight());
 }
@@ -537,15 +537,15 @@ void extStorageDeinit(void) {
      * dropped. The key of a deferred fetch goes back to ONLY_FLASH. The key of
      * a deferred delete keeps its state. */
     listNode *ln;
-    while ((ln = listFirst(ext_storage.deferred_fetches)) != NULL) {
+    while ((ln = listFirst(ext_storage.deferred_requests)) != NULL) {
         deferredRequest *df = listNodeValue(ln);
         if (!df->is_delete && dbFind(server.db[df->dbid], objectGetKey(df->entry)) == df->entry) {
             setStorageState(df->entry, STORAGE_STATE_ONLY_FLASH);
         }
-        dropDeferredFetch(ln);
+        dropDeferredRequest(ln);
     }
-    listRelease(ext_storage.deferred_fetches);
-    ext_storage.deferred_fetches = NULL;
+    listRelease(ext_storage.deferred_requests);
+    ext_storage.deferred_requests = NULL;
     storageStatus st;
     int drained = 0;
     mstime_t drain_start = 0;
@@ -957,7 +957,7 @@ static void deferRequest(int dbid, robj *o, bool is_delete) {
     df->since = mstime();
     df->is_delete = is_delete;
     incrRefCount(o); /* Released when the request is submitted or dropped. */
-    listAddNodeTail(ext_storage.deferred_fetches, df);
+    listAddNodeTail(ext_storage.deferred_requests, df);
     setStorageState(o, STORAGE_STATE_COPYING_TO_MEMORY);
     if (is_delete) {
         ext_storage.num_deletes_waiting++;
@@ -978,7 +978,7 @@ void fetchItem(serverDb *db, robj *key) {
 }
 
 /* Takes a deferred request off the list. */
-static void removeDeferredFetch(listNode *ln) {
+static void removeDeferredRequest(listNode *ln) {
     deferredRequest *df = listNodeValue(ln);
     if (df->is_delete) {
         ext_storage.num_deletes_waiting--;
@@ -987,33 +987,33 @@ static void removeDeferredFetch(listNode *ln) {
     }
     decrRefCount(df->entry);
     zfree(df);
-    listDelNode(ext_storage.deferred_fetches, ln);
+    listDelNode(ext_storage.deferred_requests, ln);
 }
 
-/* Drops a deferred fetch and wakes the clients blocked on its key, so the
+/* Drops a deferred request and wakes the clients blocked on its key, so the
  * command runs again against whatever the key is now. */
-static void dropDeferredFetch(listNode *ln) {
+static void dropDeferredRequest(listNode *ln) {
     deferredRequest *df = listNodeValue(ln);
     robj key;
     initStaticStringObject(key, objectGetKey(df->entry));
     unblockClientsInUseOnKey(&key);
-    removeDeferredFetch(ln);
+    removeDeferredRequest(ln);
 }
 
 /* Submits deferred requests in arrival order until the queue is full again. A
  * key that was flushed, replaced or deleted meanwhile is dropped instead. With
  * 'deletes_only', fetches wait. */
-static void retryDeferredFetches(bool deletes_only) {
+static void retryDeferredRequests(bool deletes_only) {
     listIter li;
     listNode *ln;
-    listRewind(ext_storage.deferred_fetches, &li);
+    listRewind(ext_storage.deferred_requests, &li);
     while ((ln = listNext(&li)) != NULL) {
         deferredRequest *df = listNodeValue(ln);
         robj *o = df->entry;
         serverDb *db = server.db[df->dbid];
         if (deletes_only && !df->is_delete) continue;
         if (dbFind(db, objectGetKey(o)) != o) {
-            dropDeferredFetch(ln);
+            dropDeferredRequest(ln);
             continue;
         }
         if (df->is_delete) {
@@ -1021,7 +1021,7 @@ static void retryDeferredFetches(bool deletes_only) {
         } else {
             if (submitFetch(df->dbid, o) == STORAGE_WOULDBLOCK) return;
         }
-        removeDeferredFetch(ln);
+        removeDeferredRequest(ln);
     }
 }
 
@@ -1029,7 +1029,7 @@ static void retryDeferredFetches(bool deletes_only) {
 static mstime_t oldestDeferredFetchMs(void) {
     listIter li;
     listNode *ln;
-    listRewind(ext_storage.deferred_fetches, &li);
+    listRewind(ext_storage.deferred_requests, &li);
     while ((ln = listNext(&li)) != NULL) {
         deferredRequest *df = listNodeValue(ln);
         if (!df->is_delete) return mstime() - df->since;
@@ -1223,7 +1223,7 @@ void extStorageDrain(void) {
     while (ext_storage.stats.num_items_spilling > 0 || ext_storage.stats.num_items_deleting > 0 ||
            ext_storage.num_deletes_waiting > 0) {
         extStoragePollCompletions();
-        retryDeferredFetches(true);
+        retryDeferredRequests(true);
     }
     unblockClientsInUseOnAllKeys();
 }
