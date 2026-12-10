@@ -1146,13 +1146,13 @@ if {$tiering_built} {
             r debug set-active-expire 0
             wait_past [spill_with_ttl k [string repeat x 1000]]
             set fetched [storage_info total_num_items_fetched_from_storage]
-            set on_storage [storage_info total_num_keys_expired_on_storage]
+            set deleted [storage_info total_num_items_deleted_from_storage]
             set expired [s expired_keys]
             assert_equal {} [r get k]
             assert_equal 0 [r dbsize]
             assert_equal [expr {$fetched + 1}] [storage_info total_num_items_fetched_from_storage]
             assert_equal [expr {$expired + 1}] [s expired_keys]
-            assert_equal $on_storage [storage_info total_num_keys_expired_on_storage]
+            assert_equal $deleted [storage_info total_num_items_deleted_from_storage]
             r debug set-active-expire 1
         } {OK} {needs:debug}
 
@@ -1519,21 +1519,23 @@ if {$tiering_built} {
             $replica config set ext-storage-throttle-enabled no maxmemory 0
         } {OK} {needs:debug}
 
-        test "A primary demoted with a delete in flight removes the key without propagating it ($engine)" {
+        # A replica doesn't expire keys. It waits for its primary's DEL.
+        test "A primary demoted with a delete in flight keeps the key once the delete finishes ($engine)" {
             demote_with_expired_key_on_flash k {
                 r debug ext-storage pause-background 1
                 assert_equal {0 {}} [r scan 0]
                 assert_equal 1 [storage_info num_items_deleting_from_storage]
             }
             assert_equal 1 [storage_info num_items_deleting_from_storage]
-            assert_equal 1 [$replica dbsize]
+            set expired [s expired_keys]
             $replica debug ext-storage pause-background 0
             wait_for_condition 50 100 {
-                [$replica dbsize] == 0
+                [storage_info num_items_deleting_from_storage] == 0
             } else {
-                fail_with_state "the key wasn't removed"
+                fail_with_state "the delete didn't finish"
             }
-            # The primary still has its own copy, so nothing reached it.
+            assert_equal 1 [$replica dbsize]
+            assert_equal $expired [s expired_keys]
             assert_equal 1 [$primary dbsize]
             $replica replicaof no one
             $replica debug set-active-expire 1

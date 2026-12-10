@@ -2418,10 +2418,11 @@ class FetchCompletionTest : public SpillSelectTest {
     /* Spills a key with a TTL, then moves the clock past the TTL, since an
      * expired key is not spilled. */
     robj *addExpiredFlashKey(const char *name) {
-        server.cmd_time_snapshot = mstime();
+        /* Spilled under an earlier clock, so the TTL has passed in real time. */
+        server.cmd_time_snapshot = mstime() - 2000;
         robj *entry = addRawKeyWithExpire(name, server.cmd_time_snapshot + 1000);
         spill(entry);
-        server.cmd_time_snapshot += 2000;
+        server.cmd_time_snapshot = mstime();
         return entry;
     }
 

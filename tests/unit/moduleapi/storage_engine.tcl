@@ -186,7 +186,7 @@ start_server [list tags {"modules" "ext-storage"} overrides $overrides] {
             puts [r info ext_storage]
             fail "the keys didn't expire"
         }
-        assert_equal 1 [getInfoProperty [r info ext_storage] ext_storage_total_num_keys_expired_on_storage]
+        assert_equal 1 [getInfoProperty [r info ext_storage] ext_storage_total_num_items_deleted_from_storage]
         assert_equal 1 [r hooks.event_count key-info-mem]
         assert_equal 0 [r hooks.event_count key-info-k]
     } {} {needs:debug}

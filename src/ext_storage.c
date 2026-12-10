@@ -60,8 +60,6 @@ typedef struct extStorageStats {
     uint64_t total_num_items_deleted;
     /* Deletes the storage engine accepted whose completion is not handled yet. */
     uint64_t num_items_deleting;
-    /* Expired keys on flash deleted without a fetch. */
-    uint64_t total_num_keys_expired_on_storage;
     /* Expiry attempts skipped because a spill, fetch or delete of the key was in flight. */
     uint64_t total_num_expiry_skipped_in_transit;
     /* Expiry attempts skipped because the storage engine's queue was full. */
@@ -153,12 +151,6 @@ typedef struct spillRequest {
     size_t value_mem_usage; /* Memory usage of the value, measured while serializing. */
 } spillRequest;
 static_assert(offsetof(spillRequest, request) == 0, "spillRequest is cast from its storageRequestContext");
-
-typedef struct deleteRequest {
-    storageRequestContext request;
-    bool is_expiry; /* Started by expiry, not by a DEL or UNLINK. */
-} deleteRequest;
-static_assert(offsetof(deleteRequest, request) == 0, "deleteRequest is cast from its storageRequestContext");
 
 typedef struct spillAccountStats {
     unsigned long num_unsized;   /* Spills in flight not yet sized. */
@@ -419,46 +411,17 @@ static void spillComplete(const storageCompletion *comp);
 static void handleGetCompletion(const storageCompletion *completion);
 static void retryDeferredRequests(bool deletes_only);
 static void dropDeferredRequest(listNode *ln);
-static storageStatus submitDelete(int dbid, robj *entry, bool is_expiry);
+static storageStatus submitDelete(int dbid, robj *entry);
 static mstime_t oldestDeferredFetchMs(void);
 storageState getStorageState(const robj *o);
 void setStorageState(robj *o, storageState state);
 
-/* True while a primary may not propagate a DEL. */
-static bool deleteIsPaused(void) {
-    return server.primary_host == NULL && isPausedActions(PAUSE_ACTION_REPLICA);
-}
-
-/* Removes an expired key whose delete finished. A replica removes it without
- * propagating, since its primary sends its own DEL. */
-static void removeExpiredKey(serverDb *db, robj *key) {
-    enterExecutionUnit(1, 0);
-    if (server.primary_host != NULL) {
-        dbGenericDelete(db, key, server.lazyfree_lazy_expire, DB_FLAG_KEY_EXPIRED);
-        notifyKeyspaceEvent(NOTIFY_EXPIRED, "expired", key, db->id);
-        signalModifiedKey(NULL, db, key);
-        server.stat_expiredkeys++;
-    } else {
-        deleteExpiredKeyAndPropagateWithDictIndex(db, key, getKVStoreIndexForKey(objectGetVal(key)));
-        server.dirty++;
-    }
-    exitExecutionUnit();
-    postExecutionUnitOperations();
-    ext_storage.stats.total_num_keys_expired_on_storage++;
-}
-
-/* True while expiry may remove an expired key whose delete finished. */
-static bool expiryCanRemove(void) {
-    if (deleteIsPaused()) return false;
-    return server.primary_host != NULL || getExpirationPolicyWithFlags(0) == POLICY_DELETE_EXPIRED;
-}
-
 /* Handles a finished delete, then wakes the clients blocked on the key. The
- * key of a DEL or UNLINK waits as PENDING_DELETION for that command to run
- * again and remove it. Other clients block again until it is gone. A DEL
- * client is freed only after its delete finishes, so the client is still
- * there. An expired key is removed here, or waits as PENDING_DELETION for the
- * next expiry when expiry can't remove it now. */
+ * key waits as PENDING_DELETION for its DEL or UNLINK to run again and remove
+ * it. Other clients block again until it is gone. A DEL client is freed only
+ * after its delete finishes, so the client is still there. An expired key is
+ * removed here, unless upstream expiry keeps it for now, as on a replica or
+ * during a pause. */
 static void handleDeleteCompletion(const storageCompletion *completion) {
     serverAssert(completion->request != NULL);
     serverAssert(ext_storage.stats.num_items_deleting > 0);
@@ -473,12 +436,14 @@ static void handleDeleteCompletion(const storageCompletion *completion) {
     robj key;
     initStaticStringObject(key, objectGetKey(entry));
     if (getStorageState(entry) == STORAGE_STATE_COPYING_TO_MEMORY && dbFind(db, objectGetKey(entry)) == entry) {
-        if (((deleteRequest *)completion->request)->is_expiry && expiryCanRemove()) {
-            robj *keyobj = createStringObject(objectGetKey(entry), sdslen(objectGetKey(entry)));
-            removeExpiredKey(db, keyobj);
-            decrRefCount(keyobj);
-        } else {
-            setStorageState(entry, STORAGE_STATE_PENDING_DELETION);
+        setStorageState(entry, STORAGE_STATE_PENDING_DELETION);
+        /* An expired key leaves the way upstream expiry removes it. Expiry is
+         * checked inside the execution unit, which refreshes the time. */
+        if (objectGetExpire(entry) != EXPIRY_NONE) {
+            enterExecutionUnit(1, 0);
+            if (expireIfNeeded(db, &key, entry, 0) == KEY_DELETED) server.dirty++;
+            exitExecutionUnit();
+            postExecutionUnitOperations();
         }
     }
     unblockClientsInUseOnKey(&key);
@@ -693,7 +658,6 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_total_num_items_fetched_from_storage:%llu\r\n"
                         "ext_storage_total_num_items_deleted_from_storage:%llu\r\n"
                         "ext_storage_num_items_deleting_from_storage:%llu\r\n"
-                        "ext_storage_total_num_keys_expired_on_storage:%llu\r\n"
                         "ext_storage_total_num_expiry_skipped_in_transit:%llu\r\n"
                         "ext_storage_total_num_expiry_skipped_queue_full:%llu\r\n"
                         "ext_storage_num_items_fetching_from_storage:%llu\r\n"
@@ -718,7 +682,6 @@ sds extStorageInfoString(sds info) {
                         (unsigned long long)st->total_num_items_fetched,
                         (unsigned long long)st->total_num_items_deleted,
                         (unsigned long long)st->num_items_deleting,
-                        (unsigned long long)st->total_num_keys_expired_on_storage,
                         (unsigned long long)st->total_num_expiry_skipped_in_transit,
                         (unsigned long long)st->total_num_expiry_skipped_queue_full,
                         (unsigned long long)st->num_items_fetching,
@@ -1036,7 +999,7 @@ static void deferRequest(int dbid, robj *o, bool is_delete) {
  * queue is full. */
 void submitRequest(int dbid, robj *o, bool is_delete) {
     serverAssert(getStorageState(o) == STORAGE_STATE_ONLY_FLASH);
-    storageStatus st = is_delete ? submitDelete(dbid, o, false) : submitFetch(dbid, o);
+    storageStatus st = is_delete ? submitDelete(dbid, o) : submitFetch(dbid, o);
     if (st == STORAGE_WOULDBLOCK) deferRequest(dbid, o, is_delete);
 }
 
@@ -1080,7 +1043,7 @@ static void retryDeferredRequests(bool deletes_only) {
             continue;
         }
         if (df->is_delete) {
-            if (submitDelete(df->dbid, o, false) == STORAGE_WOULDBLOCK) return;
+            if (submitDelete(df->dbid, o) == STORAGE_WOULDBLOCK) return;
         } else {
             if (submitFetch(df->dbid, o) == STORAGE_WOULDBLOCK) return;
         }
@@ -1153,12 +1116,11 @@ static void handleGetCompletion(const storageCompletion *completion) {
  * STORAGE_WOULDBLOCK, with nothing changed, when the queue is full.
  * TODO(#136): cap the deletes the active cycle keeps in flight, so a burst of
  * expiring keys can't fill the queue that fetches and spills share. */
-static storageStatus submitDelete(int dbid, robj *entry, bool is_expiry) {
-    deleteRequest *req = zcalloc(sizeof(*req));
-    req->request.entry = entry;
-    req->is_expiry = is_expiry;
+static storageStatus submitDelete(int dbid, robj *entry) {
+    storageRequestContext *req = zcalloc(sizeof(*req));
+    req->entry = entry;
     sds name = objectGetKey(entry);
-    storageStatus st = ext_storage.engine->del_async((uint32_t)dbid, name, sdslen(name), &req->request);
+    storageStatus st = ext_storage.engine->del_async((uint32_t)dbid, name, sdslen(name), req);
     if (st == STORAGE_WOULDBLOCK) {
         zfree(req);
         return st;
@@ -1197,7 +1159,7 @@ extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry)
         ext_storage.stats.total_num_expiry_skipped_in_transit++;
         return EXT_STORAGE_EXPIRE_LATER;
     }
-    storageStatus st = submitDelete(db->id, entry, true);
+    storageStatus st = submitDelete(db->id, entry);
     if (st == STORAGE_OK) return EXT_STORAGE_EXPIRE_DELETING;
     if (st == STORAGE_WOULDBLOCK) ext_storage.stats.total_num_expiry_skipped_queue_full++;
     return EXT_STORAGE_EXPIRE_LATER;
