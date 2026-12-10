@@ -78,11 +78,6 @@ typedef struct deferredRequest {
     bool is_delete;
 } deferredRequest;
 
-/* A set of entry pointers. The hashtable defaults hash and compare the pointer
- * itself. The reference held by the deferred fetch keeps the entry in place,
- * so the pointer stays valid. */
-static hashtableType deferredFetchSetType = {0};
-
 /* Spill accounting
  *
  * Estimates how much memory the spills in flight will free:
@@ -114,8 +109,8 @@ typedef struct extStorageContext {
     spillAccount spill_account;
     /* Fetches and deletes refused for lack of a queue slot, in arrival order. */
     list *deferred_fetches;
-    /* The entries of deferred fetches, so a second client on one key adds no second fetch. */
-    hashtable *deferred_fetch_index;
+    /* The fetches in deferred_fetches. */
+    unsigned long num_fetches_waiting;
     /* The deletes in deferred_fetches. */
     unsigned long num_deletes_waiting;
 } extStorageContext;
@@ -397,7 +392,6 @@ void extStorageInit(void) {
     ext_storage.is_keep_awake_running = false;
     ext_storage.stats = (extStorageStats){0};
     ext_storage.deferred_fetches = listCreate();
-    ext_storage.deferred_fetch_index = hashtableCreate(&deferredFetchSetType);
     spillAccountReset();
 
     serverLog(LL_NOTICE, "Data tiering enabled. Storage engine \"%s\", capacity %llu bytes.", engine->name,
@@ -540,13 +534,18 @@ void extStorageDeinit(void) {
     if (!ext_storage.open) return;
     extStorageResumeProcessing();
     /* A deferred request was never handed to the storage engine, so it is
-     * dropped. The key of a deferred delete keeps its state. */
+     * dropped. The key of a deferred fetch goes back to ONLY_FLASH. The key of
+     * a deferred delete keeps its state. */
     listNode *ln;
-    while ((ln = listFirst(ext_storage.deferred_fetches)) != NULL) dropDeferredFetch(ln);
+    while ((ln = listFirst(ext_storage.deferred_fetches)) != NULL) {
+        deferredRequest *df = listNodeValue(ln);
+        if (!df->is_delete && dbFind(server.db[df->dbid], objectGetKey(df->entry)) == df->entry) {
+            setStorageState(df->entry, STORAGE_STATE_ONLY_FLASH);
+        }
+        dropDeferredFetch(ln);
+    }
     listRelease(ext_storage.deferred_fetches);
     ext_storage.deferred_fetches = NULL;
-    hashtableRelease(ext_storage.deferred_fetch_index);
-    ext_storage.deferred_fetch_index = NULL;
     storageStatus st;
     int drained = 0;
     mstime_t drain_start = 0;
@@ -666,7 +665,7 @@ sds extStorageInfoString(sds info) {
                         (unsigned long long)st->num_items_deleting,
                         (unsigned long long)st->num_items_fetching,
                         (unsigned long long)st->total_num_fetch_errors,
-                        (unsigned long)hashtableSize(ext_storage.deferred_fetch_index),
+                        ext_storage.num_fetches_waiting,
                         (unsigned long long)st->total_num_fetches_deferred,
                         (long long)oldestDeferredFetchMs(),
                         (unsigned long long)st->total_num_keep_awake_wakeups,
@@ -949,8 +948,8 @@ static storageStatus submitFetch(int dbid, robj *o) {
 }
 
 /* Puts a fetch or a delete aside until a queue slot frees. The clients blocked
- * on the key stay blocked meanwhile. A fetch keeps the entry ONLY_FLASH. A
- * delete makes it COPYING_TO_MEMORY, so it is neither fetched nor spilled. */
+ * on the key stay blocked meanwhile. The entry is COPYING_TO_MEMORY, as when
+ * submitted, so it gets no second request and is not spilled. */
 static void deferRequest(int dbid, robj *o, bool is_delete) {
     deferredRequest *df = zcalloc(sizeof(*df));
     df->dbid = dbid;
@@ -959,33 +958,32 @@ static void deferRequest(int dbid, robj *o, bool is_delete) {
     df->is_delete = is_delete;
     incrRefCount(o); /* Released when the request is submitted or dropped. */
     listAddNodeTail(ext_storage.deferred_fetches, df);
+    setStorageState(o, STORAGE_STATE_COPYING_TO_MEMORY);
     if (is_delete) {
-        setStorageState(o, STORAGE_STATE_COPYING_TO_MEMORY);
         ext_storage.num_deletes_waiting++;
     } else {
-        serverAssert(hashtableAdd(ext_storage.deferred_fetch_index, o));
+        ext_storage.num_fetches_waiting++;
         ext_storage.stats.total_num_fetches_deferred++;
     }
 }
 
 /* Submits a fetch for one ONLY_FLASH object, or defers it when the queue is
- * full. A key whose fetch is already deferred gets no second one. */
+ * full. A key with a fetch or delete already pending gets no second one. */
 void fetchItem(serverDb *db, robj *key) {
     robj *o = dbFind(db, objectGetVal(key));
     storageState state = getStorageState(o);
     if (state == STORAGE_STATE_COPYING_TO_MEMORY) return;
     serverAssert(state == STORAGE_STATE_ONLY_FLASH);
-    if (hashtableFind(ext_storage.deferred_fetch_index, o, NULL)) return;
     if (submitFetch(db->id, o) == STORAGE_WOULDBLOCK) deferRequest(db->id, o, false);
 }
 
-/* Takes a deferred request off the list, and a fetch off the index. */
+/* Takes a deferred request off the list. */
 static void removeDeferredFetch(listNode *ln) {
     deferredRequest *df = listNodeValue(ln);
     if (df->is_delete) {
         ext_storage.num_deletes_waiting--;
     } else {
-        serverAssert(hashtableDelete(ext_storage.deferred_fetch_index, df->entry));
+        ext_storage.num_fetches_waiting--;
     }
     decrRefCount(df->entry);
     zfree(df);
@@ -1014,15 +1012,13 @@ static void retryDeferredFetches(bool deletes_only) {
         robj *o = df->entry;
         serverDb *db = server.db[df->dbid];
         if (deletes_only && !df->is_delete) continue;
-        if (dbFind(db, objectGetKey(o)) != o ||
-            (!df->is_delete && getStorageState(o) != STORAGE_STATE_ONLY_FLASH)) {
+        if (dbFind(db, objectGetKey(o)) != o) {
             dropDeferredFetch(ln);
             continue;
         }
         if (df->is_delete) {
             if (submitDelete(db, o) == STORAGE_WOULDBLOCK) return;
         } else {
-            serverAssert(getStorageState(o) == STORAGE_STATE_ONLY_FLASH);
             if (submitFetch(df->dbid, o) == STORAGE_WOULDBLOCK) return;
         }
         removeDeferredFetch(ln);

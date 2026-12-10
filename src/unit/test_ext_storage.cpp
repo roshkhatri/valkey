@@ -2975,7 +2975,7 @@ TEST_F(BlockClientTest, AFetchIsDeferredWhenTheQueueIsFullAndRunsLater) {
 
     EXPECT_TRUE(extStorageBlockClientIfRequired(c));
     EXPECT_TRUE(isBlocked(c));
-    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
     EXPECT_EQ(numDeferred(), 1u);
     EXPECT_EQ(numFetching(), 0u);
 
@@ -3081,7 +3081,7 @@ TEST_F(BlockClientTest, DeferredFetchesRetryInArrivalOrderUntilTheQueueIsFullAga
     EXPECT_EQ(numDeferred(), 1u);
     EXPECT_EQ(numFetching(), 1u);
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
-    EXPECT_EQ(getStorageState(b), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(getStorageState(b), STORAGE_STATE_COPYING_TO_MEMORY); /* still waiting */
     EXPECT_TRUE(isBlocked(ca));
     EXPECT_TRUE(isBlocked(cb));
 
@@ -3095,9 +3095,10 @@ TEST_F(BlockClientTest, DeferredFetchesRetryInArrivalOrderUntilTheQueueIsFullAga
 }
 
 /* A deferred fetch whose client went away is dropped at shutdown. Nothing is
- * left to wake and nothing was handed to the storage engine. */
+ * left to wake and nothing was handed to the storage engine. Its key goes back
+ * to ONLY_FLASH. */
 TEST_F(BlockClientTest, ShutdownDropsADeferredFetchAfterItsClientIsFreed) {
-    addFlashKey("a");
+    robj *a = addFlashKey("a");
     client *c = makeClient("get a");
     fillEngineQueue();
     EXPECT_TRUE(extStorageBlockClientIfRequired(c));
@@ -3108,6 +3109,7 @@ TEST_F(BlockClientTest, ShutdownDropsADeferredFetchAfterItsClientIsFreed) {
 
     extStorageDeinit(); /* TearDown's call is then a no-op */
     EXPECT_FALSE(c->flag.unblocked);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_FLASH);
 }
 
 /* The age of the oldest deferred fetch is 0 with none waiting. */
@@ -3159,10 +3161,9 @@ TEST_F(BlockClientTest, ADeferredFetchInAnotherDbRunsAgainstThatDb) {
     server.dbnum = 1;
 }
 
-/* A DEL can start the delete of a key whose fetch waits for a queue slot. The
- * waiting fetch is then dropped, and the key waits for its DEL once the delete
- * finishes. */
-TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchDropsTheFetch) {
+/* A DEL of a key whose fetch waits for a queue slot blocks behind the fetch
+ * and starts no delete. Both clients wake once the value is back in memory. */
+TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchWaitsForTheFetch) {
     server.clients_index = raxNew();
     robj *a = addFlashKey("a");
     client *get = makeClient("get a");
@@ -3170,24 +3171,17 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchDropsTheFetch) {
     EXPECT_TRUE(extStorageBlockClientIfRequired(get));
     EXPECT_EQ(numDeferred(), 1u);
 
-    /* One request run by hand frees one slot, which the delete takes. */
-    debugExtStorage("pause-foreground", "1");
-    ASSERT_EQ(storageMockRunIo(1), 1);
     client *del = makeClient("del a");
     EXPECT_TRUE(extStorageBlockClientIfRequired(del));
-    EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
-    /* The paused foreground handles no completion, so the pass finds the
-     * waiting fetch while its delete is in flight. */
-    extStorageBeforeSleep();
-    EXPECT_EQ(numDeferred(), 0u);
-    debugExtStorage("pause-foreground", "0");
+    EXPECT_TRUE(isBlocked(del));
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
 
-    for (int i = 0; i < 32 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
-        extStorageBeforeSleep();
-    }
-    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
-    EXPECT_EQ(getStorageState(a), STORAGE_STATE_PENDING_DELETION);
-    EXPECT_EQ(numFetched(), 0u);
+    waitForFetches(get);
+    EXPECT_FALSE(isBlocked(get));
+    EXPECT_FALSE(isBlocked(del));
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_EQ(numFetched(), 1u);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 0u);
     raxFree(server.clients_index);
     server.clients_index = NULL;
 }
