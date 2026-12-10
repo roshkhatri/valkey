@@ -973,14 +973,12 @@ static void deferRequest(int dbid, robj *o, bool is_delete) {
     }
 }
 
-/* Submits a fetch for one ONLY_FLASH object, or defers it when the queue is
- * full. A key with a fetch or delete already pending gets no second one. */
-void fetchItem(serverDb *db, robj *key) {
-    robj *o = dbFind(db, objectGetVal(key));
-    storageState state = getStorageState(o);
-    if (state == STORAGE_STATE_COPYING_TO_MEMORY) return;
-    serverAssert(state == STORAGE_STATE_ONLY_FLASH);
-    if (submitFetch(db->id, o) == STORAGE_WOULDBLOCK) deferRequest(db->id, o, false);
+/* Submits a fetch or a delete for one ONLY_FLASH object, or defers it when the
+ * queue is full. */
+void submitRequest(int dbid, robj *o, bool is_delete) {
+    serverAssert(getStorageState(o) == STORAGE_STATE_ONLY_FLASH);
+    storageStatus st = is_delete ? submitDelete(dbid, o) : submitFetch(dbid, o);
+    if (st == STORAGE_WOULDBLOCK) deferRequest(dbid, o, is_delete);
 }
 
 /* Takes a deferred request off the list. */
@@ -1044,7 +1042,7 @@ static mstime_t oldestDeferredFetchMs(void) {
 }
 
 /* Moves a fetched value into its entry, then unblocks the clients waiting on
- * the key. fetchItem's reference on the request's entry keeps it from being
+ * the key. submitFetch's reference on the request's entry keeps it from being
  * freed or moved by defrag until now. */
 static void handleGetCompletion(const storageCompletion *completion) {
     serverAssert(ext_storage.stats.num_items_fetching > 0);
@@ -1086,20 +1084,6 @@ static void handleGetCompletion(const storageCompletion *completion) {
     initStaticStringObject(key, objectGetKey(entry));
     unblockClientsInUseOnKey(&key);
     decrRefCount(entry);
-}
-
-/* Determines if the client should be blocked on a key. */
-static bool shouldBlockClientOnKey(robj *item) {
-    if (!item) return false; /* If the item doesn't exist, external storage doesn't handle it */
-    storageState state = getStorageState(item);
-    return state != STORAGE_STATE_ONLY_MEMORY;
-}
-
-/* Determines if a fetchRequest should be submitted. */
-static bool shouldFetchItem(robj *item) {
-    if (!item) return false; /* If the item doesn't exist, external storage doesn't handle it */
-    storageState state = getStorageState(item);
-    return state == STORAGE_STATE_ONLY_FLASH;
 }
 
 /* Most keys a command can have before the key array is allocated on the heap. */
@@ -1153,25 +1137,33 @@ bool extStorageBlockClientIfRequired(client *c) {
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));
-        /* Any DEL or UNLINK removes a key whose flash record is deleted, then
-         * the others see it gone.
-         * TODO(#50): SWAPDB can move a key waiting for its DEL to another db.
-         * TODO(#74): after a failover makes this node a replica, the
-         * primary's DEL of the key blocks the primary's client. */
-        if (is_delete && item != NULL && getStorageState(item) == STORAGE_STATE_PENDING_DELETION) {
-            unblockClientsInUseOnKey(key);
-            continue;
+        if (item == NULL) continue;
+        switch (getStorageState(item)) {
+        case STORAGE_STATE_ONLY_MEMORY: continue;
+        case STORAGE_STATE_ONLY_FLASH:
+            /* A DEL or UNLINK deletes the flash record and never fetches the
+             * value. On a full queue the request waits for a slot. */
+            submitRequest(c->db->id, item, is_delete);
+            break;
+        case STORAGE_STATE_COPYING_TO_FLASH:
+        case STORAGE_STATE_COPYING_TO_MEMORY:
+            /* A spill, fetch or delete is underway. Any command on the key,
+             * including a DEL behind a GET, waits for it. */
+            break;
+        case STORAGE_STATE_PENDING_DELETION:
+            /* Any DEL or UNLINK removes a key whose flash record is deleted,
+             * then the others see it gone.
+             * TODO(#50): SWAPDB can move a key waiting for its DEL to another db.
+             * TODO(#74): after a failover makes this node a replica, the
+             * primary's DEL of the key blocks the primary's client. */
+            if (is_delete) {
+                unblockClientsInUseOnKey(key);
+                continue;
+            }
+            break;
+        case STORAGE_STATE_NUM_STATES: serverPanic("Invalid storage state");
         }
-        /* A DEL or UNLINK deletes the flash record and never fetches the value.
-         * On a full queue the delete waits for a slot. */
-        if (is_delete && shouldFetchItem(item)) {
-            if (submitDelete(c->db->id, item) == STORAGE_WOULDBLOCK) deferRequest(c->db->id, item, true);
-            keys[n++] = key;
-            continue;
-        }
-        if (shouldBlockClientOnKey(item)) keys[n++] = key;
-        /* fetchItem should go last because it can mutate the storage state. */
-        if (shouldFetchItem(item)) fetchItem(c->db, key);
+        keys[n++] = key;
     }
     if (n > 0) blockClientInUseOnKeys(c, n, keys); /* All the keys that spilled. */
 

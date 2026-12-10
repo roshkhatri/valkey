@@ -28,7 +28,7 @@ extern "C" {
 #include "storage/storage.h"
 #include "storage/storage_flashcache.h"
 #include "storage/storage_mock.h"
-void fetchItem(serverDb *db, robj *key);
+void submitRequest(int dbid, robj *o, bool is_delete);
 extern hashtableType commandSetType;
 void streamFreeCG(streamCG *cg);
 void createSharedObjects(void);
@@ -2411,10 +2411,7 @@ class FetchCompletionTest : public SpillSelectTest {
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry, int dbid = 0) {
-        sds key = objectGetKey(entry);
-        robj *k = createStringObject(key, sdslen(key));
-        fetchItem(server.db[dbid], k);
-        decrRefCount(k); /* the fetch holds the entry, not this key */
+        submitRequest(dbid, entry, false);
     }
 
     /* Queues spills until the storage engine refuses one, so the next request
@@ -3584,10 +3581,7 @@ class ExtStoragePauseTest : public SpillSelectTest, public ::testing::WithParamI
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry) {
-        sds key = objectGetKey(entry);
-        robj *k = createStringObject(key, sdslen(key));
-        fetchItem(server.db[0], k);
-        decrRefCount(k);
+        submitRequest(0, entry, false);
     }
 
     /* Checks the 200-byte value from addRawKey is back in memory. */
