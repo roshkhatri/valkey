@@ -24,6 +24,13 @@ static inline bool extStorageThrottleBandIsValid(void) {
             server.ext_storage_throttle_start_percent < server.ext_storage_throttle_max_percent);
 }
 
+/* Result of extStorageTryExpire() for an expired key. */
+typedef enum {
+    EXT_STORAGE_EXPIRE_NOW,      /* The key can be deleted now. */
+    EXT_STORAGE_EXPIRE_DELETING, /* This call started the delete of its flash record. */
+    EXT_STORAGE_EXPIRE_LATER,    /* Nothing was started. Try again later. */
+} extStorageExpireResult;
+
 #ifdef USE_EXT_STORAGE
 
 #include "storage/storage.h"
@@ -88,6 +95,11 @@ bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 void extStorageDrain(void);
 bool extStorageDelayFreeClient(client *c);
 
+/* Starts the expiry of an expired key. Either key or entry may be NULL, but
+ * not both. A NULL entry is looked up by key. For a key on flash, this submits
+ * the delete of its record, and the key is deleted once that completes. */
+extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry);
+
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */
 bool extStorageSpillPolicyConflicts(void);
 
@@ -112,6 +124,12 @@ static inline void extStorageDrain(void) {
 static inline bool extStorageDelayFreeClient(client *c) {
     UNUSED(c);
     return false;
+}
+static inline extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
+    UNUSED(db);
+    UNUSED(key);
+    UNUSED(entry);
+    return EXT_STORAGE_EXPIRE_NOW;
 }
 
 #endif /* USE_EXT_STORAGE */
