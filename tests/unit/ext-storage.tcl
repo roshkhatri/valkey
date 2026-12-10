@@ -923,11 +923,6 @@ if {$tiering_built} {
             $rd_del close
             $rd_get close
             assert_equal 0 [r dbsize]
-            wait_for_condition 100 50 {
-                [storage_info num_keys_pending_deletion] == 0
-            } else {
-                fail_with_state "the key stayed PENDING_DELETION"
-            }
         } {} {needs:debug}
 
         test "A DEL client killed while its delete is held leaves no key behind ($engine)" {
@@ -951,7 +946,6 @@ if {$tiering_built} {
             } else {
                 fail_with_state "the key stayed after its client was killed"
             }
-            assert_equal 0 [storage_info num_keys_pending_deletion]
             r set marker 1
             assert_replication_stream $repl {
                 {select *}
@@ -984,7 +978,6 @@ if {$tiering_built} {
                     fail_with_state "the delete didn't finish"
                 }
                 wait_for_blocked_clients_count 0
-                assert_equal 1 [storage_info num_keys_pending_deletion]
                 assert_equal 1 [r dbsize]
             } err]} {
                 r client unpause
@@ -1061,26 +1054,6 @@ if {$tiering_built} {
             r config set notify-keyspace-events ""
         } {OK} {needs:debug}
 
-        # The DEL runs against its db index, so SWAPDB replies TRYAGAIN until it runs.
-        test "SWAPDB with a DEL waiting for a slot replies TRYAGAIN until the DEL runs ($engine)" {
-            r flushall
-            r set k [string repeat x 1000]
-            assert_equal OK [r debug ext-storage spill k]
-            wait_for_flash k
-            fill_storage_queue
-            set rd [valkey_deferring_client]
-            $rd del k
-            wait_for_blocked_clients_count 1
-            assert_error {TRYAGAIN*} {r swapdb 9 8}
-            assert_equal 1 [$rd read]
-            $rd close
-            assert_equal OK [r swapdb 9 8]
-            assert_equal 0 [r exists k]
-            r select 8
-            assert_equal 0 [r exists k]
-            r select 9
-        } {OK} {needs:debug}
-
         # TODO(#45): a DEL in MULTI fetches, since the transaction may not run.
         test "A DEL in MULTI fetches the key ($engine)" {
             r flushall
@@ -1112,7 +1085,6 @@ if {$tiering_built} {
                 $rd close
                 assert_equal 0 [storage_info background_paused]
                 assert_equal 0 [storage_info num_items_deleting_from_storage]
-                assert_equal 0 [storage_info num_keys_pending_deletion]
                 assert_equal 0 [r dbsize]
                 r select 8
                 assert_equal 0 [r dbsize]

@@ -3186,7 +3186,6 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchDropsTheFetch) {
         extStorageBeforeSleep();
     }
     ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
-    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_PENDING_DELETION);
     EXPECT_EQ(numFetched(), 0u);
     raxFree(server.clients_index);
