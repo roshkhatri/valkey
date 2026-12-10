@@ -1004,6 +1004,7 @@ if {$tiering_built} {
             wait_for_flash k
             fill_storage_queue
             set fetched [storage_info total_num_items_fetched_from_storage]
+            set deferred [storage_info total_num_deletes_deferred]
             set size [r dbsize]
             set rd_del [valkey_deferring_client]
             set rd_get [valkey_deferring_client]
@@ -1013,6 +1014,7 @@ if {$tiering_built} {
             wait_for_blocked_clients_count 2
             assert_equal $size [r dbsize]
             assert_equal 1 [storage_info num_deletes_deferred]
+            assert_equal [expr {$deferred + 1}] [storage_info total_num_deletes_deferred]
             r debug ext-storage pause-background 0
             assert_equal 1 [$rd_del read]
             assert_equal {} [$rd_get read]

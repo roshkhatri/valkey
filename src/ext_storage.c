@@ -66,6 +66,8 @@ typedef struct extStorageStats {
     uint64_t total_num_fetch_errors;
     /* Fetches the storage engine refused for lack of a queue slot. */
     uint64_t total_num_fetches_deferred;
+    /* Deletes the storage engine refused for lack of a queue slot. */
+    uint64_t total_num_deletes_deferred;
     /* Keep-awake timer runs. */
     uint64_t total_num_keep_awake_wakeups;
 } extStorageStats;
@@ -647,6 +649,7 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_num_fetches_deferred:%lu\r\n"
                         "ext_storage_num_deletes_deferred:%lu\r\n"
                         "ext_storage_total_num_fetches_deferred:%llu\r\n"
+                        "ext_storage_total_num_deletes_deferred:%llu\r\n"
                         "ext_storage_deferred_fetch_oldest_ms:%lld\r\n"
                         "ext_storage_total_num_keep_awake_wakeups:%llu\r\n"
                         "ext_storage_foreground_paused:%d\r\n"
@@ -668,6 +671,7 @@ sds extStorageInfoString(sds info) {
                         ext_storage.num_fetches_waiting,
                         ext_storage.num_deletes_waiting,
                         (unsigned long long)st->total_num_fetches_deferred,
+                        (unsigned long long)st->total_num_deletes_deferred,
                         (long long)oldestDeferredFetchMs(),
                         (unsigned long long)st->total_num_keep_awake_wakeups,
                         ext_storage.is_foreground_paused,
@@ -962,6 +966,7 @@ static void deferRequest(int dbid, robj *o, bool is_delete) {
     setStorageState(o, STORAGE_STATE_COPYING_TO_MEMORY);
     if (is_delete) {
         ext_storage.num_deletes_waiting++;
+        ext_storage.stats.total_num_deletes_deferred++;
     } else {
         ext_storage.num_fetches_waiting++;
         ext_storage.stats.total_num_fetches_deferred++;
