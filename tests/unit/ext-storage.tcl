@@ -1012,12 +1012,14 @@ if {$tiering_built} {
             $rd_get get k
             wait_for_blocked_clients_count 2
             assert_equal $size [r dbsize]
+            assert_equal 1 [storage_info num_deletes_deferred]
             r debug ext-storage pause-background 0
             assert_equal 1 [$rd_del read]
             assert_equal {} [$rd_get read]
             $rd_del close
             $rd_get close
             assert_equal [expr {$size - 1}] [r dbsize]
+            assert_equal 0 [storage_info num_deletes_deferred]
             assert_equal $fetched [storage_info total_num_items_fetched_from_storage]
         } {} {needs:debug}
 

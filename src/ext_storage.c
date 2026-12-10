@@ -405,7 +405,7 @@ static void spillComplete(const storageCompletion *comp);
 static void handleGetCompletion(const storageCompletion *completion);
 static void retryDeferredRequests(bool deletes_only);
 static void dropDeferredRequest(listNode *ln);
-static storageStatus submitDelete(serverDb *db, robj *entry);
+static storageStatus submitDelete(int dbid, robj *entry);
 static mstime_t oldestDeferredFetchMs(void);
 storageState getStorageState(const robj *o);
 void setStorageState(robj *o, storageState state);
@@ -503,7 +503,7 @@ void extStorageBeforeSleep(void) {
     while (extStoragePollCompletions() == EXT_STORAGE_POLL_BATCH &&
            getMonotonicUs() - start < EXT_STORAGE_DRAIN_BUDGET_US) {
     }
-    retryDeferredRequests(false);
+    retryDeferredRequests(false); /* fetches and deletes */
     spillIfOverMaxmemory();
     debugServerAssert(ext_storage.is_keep_awake_running || !extStorageHasRequestsInFlight());
 }
@@ -534,12 +534,11 @@ void extStorageDeinit(void) {
     if (!ext_storage.open) return;
     extStorageResumeProcessing();
     /* A deferred request was never handed to the storage engine, so it is
-     * dropped. The key of a deferred fetch goes back to ONLY_FLASH. The key of
-     * a deferred delete keeps its state. */
+     * dropped and its key goes back to ONLY_FLASH. */
     listNode *ln;
     while ((ln = listFirst(ext_storage.deferred_requests)) != NULL) {
         deferredRequest *df = listNodeValue(ln);
-        if (!df->is_delete && dbFind(server.db[df->dbid], objectGetKey(df->entry)) == df->entry) {
+        if (dbFind(server.db[df->dbid], objectGetKey(df->entry)) == df->entry) {
             setStorageState(df->entry, STORAGE_STATE_ONLY_FLASH);
         }
         dropDeferredRequest(ln);
@@ -646,6 +645,7 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_num_items_fetching_from_storage:%llu\r\n"
                         "ext_storage_total_num_fetch_errors:%llu\r\n"
                         "ext_storage_num_fetches_deferred:%lu\r\n"
+                        "ext_storage_num_deletes_deferred:%lu\r\n"
                         "ext_storage_total_num_fetches_deferred:%llu\r\n"
                         "ext_storage_deferred_fetch_oldest_ms:%lld\r\n"
                         "ext_storage_total_num_keep_awake_wakeups:%llu\r\n"
@@ -666,6 +666,7 @@ sds extStorageInfoString(sds info) {
                         (unsigned long long)st->num_items_fetching,
                         (unsigned long long)st->total_num_fetch_errors,
                         ext_storage.num_fetches_waiting,
+                        ext_storage.num_deletes_waiting,
                         (unsigned long long)st->total_num_fetches_deferred,
                         (long long)oldestDeferredFetchMs(),
                         (unsigned long long)st->total_num_keep_awake_wakeups,
@@ -1001,7 +1002,7 @@ static void dropDeferredRequest(listNode *ln) {
 }
 
 /* Submits deferred requests in arrival order until the queue is full again. A
- * key that was flushed, replaced or deleted meanwhile is dropped instead. With
+ * key removed meanwhile by a flush or a diskless load is dropped instead. With
  * 'deletes_only', fetches wait. */
 static void retryDeferredRequests(bool deletes_only) {
     listIter li;
@@ -1017,7 +1018,7 @@ static void retryDeferredRequests(bool deletes_only) {
             continue;
         }
         if (df->is_delete) {
-            if (submitDelete(db, o) == STORAGE_WOULDBLOCK) return;
+            if (submitDelete(df->dbid, o) == STORAGE_WOULDBLOCK) return;
         } else {
             if (submitFetch(df->dbid, o) == STORAGE_WOULDBLOCK) return;
         }
@@ -1102,11 +1103,11 @@ static bool shouldFetchItem(robj *item) {
 /* Submits the delete of the flash record of 'entry'. Until it completes, the
  * key is COPYING_TO_MEMORY like a fetch, and commands on it block. Returns
  * STORAGE_WOULDBLOCK, with nothing changed, when the queue is full. */
-static storageStatus submitDelete(serverDb *db, robj *entry) {
+static storageStatus submitDelete(int dbid, robj *entry) {
     storageRequestContext *req = zcalloc(sizeof(*req));
     req->entry = entry;
     sds name = objectGetKey(entry);
-    storageStatus st = ext_storage.engine->del_async((uint32_t)db->id, name, sdslen(name), req);
+    storageStatus st = ext_storage.engine->del_async((uint32_t)dbid, name, sdslen(name), req);
     if (st == STORAGE_WOULDBLOCK) {
         zfree(req);
         return st;
@@ -1159,7 +1160,7 @@ bool extStorageBlockClientIfRequired(client *c) {
         /* A DEL or UNLINK deletes the flash record and never fetches the value.
          * On a full queue the delete waits for a slot. */
         if (is_delete && shouldFetchItem(item)) {
-            if (submitDelete(c->db, item) == STORAGE_WOULDBLOCK) deferRequest(c->db->id, item, true);
+            if (submitDelete(c->db->id, item) == STORAGE_WOULDBLOCK) deferRequest(c->db->id, item, true);
             keys[n++] = key;
             continue;
         }
