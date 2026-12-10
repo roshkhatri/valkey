@@ -925,36 +925,33 @@ if {$tiering_built} {
             assert_equal 0 [r dbsize]
         } {} {needs:debug}
 
-        test "A DEL client killed while its delete is held leaves no key behind ($engine)" {
-            r flushall
-            set repl [attach_to_replication_stream]
-            r set k [string repeat x 1000]
-            assert_equal OK [r debug ext-storage spill k]
-            wait_for_flash k
-            r debug ext-storage pause-background 1
-            set rd [valkey_deferring_client]
-            $rd client id
-            set id [$rd read]
-            $rd del k
-            wait_for_blocked_clients_count 1
-            # The client is freed once its delete finishes.
-            assert_equal 1 [r client kill id $id]
-            r debug ext-storage pause-background 0
-            wait_for_blocked_clients_count 0
-            wait_for_condition 100 50 {
-                [r dbsize] == 0
-            } else {
-                fail_with_state "the key stayed after its client was killed"
-            }
-            r set marker 1
-            assert_replication_stream $repl {
-                {select *}
-                {set k *}
-                {del k}
-                {set marker 1}
-            }
-            close_replication_stream $repl
-        } {} {needs:debug needs:repl}
+        foreach cmd {del unlink} {
+            test "A $cmd client killed while its delete is held leaves no key behind ($engine)" {
+                r flushall
+                set repl [attach_to_replication_stream]
+                r set k [string repeat x 1000]
+                assert_equal OK [r debug ext-storage spill k]
+                wait_for_flash k
+                r debug ext-storage pause-background 1
+                set rd [valkey_deferring_client]
+                $rd client id
+                set id [$rd read]
+                $rd $cmd k
+                wait_for_blocked_clients_count 1
+                # The client runs its command once more before it is freed.
+                assert_equal 1 [r client kill id $id]
+                r debug ext-storage pause-background 0
+                wait_for_blocked_clients_count 0
+                wait_for_condition 100 50 {
+                    [r dbsize] == 0
+                } else {
+                    fail_with_state "the key stayed after its client was killed"
+                }
+                r set marker 1
+                assert_replication_stream $repl [list {select *} {set k *} [list $cmd k] {set marker 1}]
+                close_replication_stream $repl
+            } {} {needs:debug needs:repl}
+        }
 
         test "A killed DEL client's key waits for CLIENT PAUSE WRITE to end before its DEL goes out ($engine)" {
             r flushall

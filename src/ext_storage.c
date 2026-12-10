@@ -416,19 +416,6 @@ static mstime_t oldestDeferredFetchMs(void);
 storageState getStorageState(const robj *o);
 void setStorageState(robj *o, storageState state);
 
-/* Removes a key whose flash record is deleted, as a DEL, when its client
- * won't. A replica removes it without propagating. */
-static void removeDeletedKey(serverDb *db, robj *key) {
-    enterExecutionUnit(1, 0);
-    dbSyncDelete(db, key);
-    signalModifiedKey(NULL, db, key);
-    notifyKeyspaceEvent(NOTIFY_GENERIC, "del", key, db->id);
-    if (server.primary_host == NULL) propagateDeletion(db, key, 0, getKVStoreIndexForKey(objectGetVal(key)));
-    server.dirty++;
-    exitExecutionUnit();
-    postExecutionUnitOperations();
-}
-
 /* Handles a finished delete, then wakes the clients blocked on the key. The
  * key waits as PENDING_DELETION for its DEL or UNLINK to run again and remove
  * it. Other clients block again until it is gone. A DEL client is freed only
@@ -1245,26 +1232,27 @@ void extStorageDrain(void) {
     unblockClientsInUseOnAllKeys();
 }
 
-/* A closing DEL or UNLINK won't run again, so the keys whose flash record it
- * deleted are removed here. Returns true, with nothing removed, while a
- * request on one of its keys is still in flight, or a primary may not
- * propagate the DEL during CLIENT PAUSE WRITE. The client is then freed later. */
+/* A closing DEL or UNLINK whose flash records are deleted runs once more
+ * before it is freed, so its keys are removed. Returns true while it waits for
+ * a delete in flight, its wake-up, the end of a write pause, or the end of the
+ * command that is freeing it. The client is then freed later. */
 bool extStorageDelayFreeClient(client *c) {
     if (!ext_storage.open || !c->flag.pending_command || c->cmd == NULL || !isDeleteWithoutValue(c)) return false;
-    bool paused = server.primary_host == NULL && isPausedActions(PAUSE_ACTION_REPLICA);
-    bool delay = false;
+    bool pending = false;
     for (int j = 1; j < c->argc; j++) {
         robj *item = dbFind(c->db, objectGetVal(c->argv[j]));
         if (item == NULL) continue;
         storageState state = getStorageState(item);
-        if (state == STORAGE_STATE_COPYING_TO_MEMORY || (state == STORAGE_STATE_PENDING_DELETION && paused)) {
-            delay = true;
-        } else if (state == STORAGE_STATE_PENDING_DELETION) {
-            removeDeletedKey(c->db, c->argv[j]);
-            unblockClientsInUseOnKey(c->argv[j]);
-        }
+        if (state == STORAGE_STATE_COPYING_TO_MEMORY) return true;
+        if (state == STORAGE_STATE_PENDING_DELETION) pending = true;
     }
-    return delay;
+    if (!pending) return false;
+    /* Run only from the async free queue, where close_asap drops the reply,
+     * once the client is no longer waiting on its keys. */
+    if (c->flag.blocked || c->flag.unblocked || !c->flag.close_asap || server.execution_nesting) return true;
+    if (isPausedActions(PAUSE_ACTION_CLIENT_WRITE | PAUSE_ACTION_CLIENT_ALL)) return true;
+    processCommandAndResetClient(c);
+    return c->flag.blocked;
 }
 
 #endif /* USE_EXT_STORAGE */
