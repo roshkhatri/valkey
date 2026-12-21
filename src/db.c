@@ -502,6 +502,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
     hashtablePosition pos;
     void **ref = kvstoreHashtableTwoPhasePopFindRef(db->keys, dict_index, objectGetVal(key), &pos);
     if (ref != NULL) {
+        /* TODO(#64): snapshots do not yet serialize keys on flash. */
         bgIteration_keyDelete(db->id, (sds)objectGetVal(key));
         hotkeysRecordDelete(key, db->id, flags);
 
@@ -534,6 +535,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
             dbUntrackKeyWithVolatileItems(db, val);
         }
 
+        extStorageKeyRemoved(db, val);
         /* A value on flash is NULL, so lazy free can't size it. */
         if (async && extStorageIsMemoryOnly(val)) {
             freeObjAsync(key, val, db->id);
@@ -702,7 +704,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* The storage engine may still be reading values that are about to be
      * freed, and deletes in flight still hold their keys.
      * TODO(#51): values on flash are not deleted from the storage engine. */
-    extStorageDrain();
+    extStorageDrain(dbnum);
 
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
@@ -923,6 +925,7 @@ void flushallCommand(client *c) {
 
 /* This command implements DEL and UNLINK. */
 void delGenericCommand(client *c, int lazy) {
+    if (extStorageBlockExpiredDelete(c)) return;
     int numdel = 0, j;
 
     for (j = 1; j < c->argc; j++) {
@@ -1881,7 +1884,7 @@ int dbSwapDatabases(int id1, int id2) {
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
     /* Deletes in flight hold entries of the tables that are about to be freed. */
-    extStorageDrain();
+    extStorageDrain(-1);
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);

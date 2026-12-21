@@ -90,15 +90,20 @@ bool extStorageBlockClientIfRequired(client *c);
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 
-/* Waits for every spill and delete in flight to finish. Any DEBUG pause is
- * lifted first. */
-void extStorageDrain(void);
-bool extStorageDelayFreeClient(client *c);
+/* Waits for every spill and delete in flight to finish, then releases expiry
+ * references to the DB about to be replaced. A dbnum of -1 replaces all DBs.
+ * Any DEBUG pause is lifted first. */
+void extStorageDrain(int dbnum);
 
-/* Starts the expiry of an expired key. Either key or entry may be NULL, but
- * not both. A NULL entry is looked up by key. For a key on flash, this submits
- * the delete of its record, and the key is deleted once that completes. */
+/* Starts expiry for a key on flash and removes it after the erase. Either
+ * key or entry may be NULL, but not both. */
 extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry);
+
+/* Starts expiry for DEL keys by the command's own time snapshot. */
+bool extStorageBlockExpiredDelete(client *c);
+
+/* Queues the flash erase of a key that has been removed from the DB. */
+void extStorageKeyRemoved(serverDb *db, robj *val);
 
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */
 bool extStorageSpillPolicyConflicts(void);
@@ -119,17 +124,22 @@ static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     UNUSED(mem_tofree);
     return true;
 }
-static inline void extStorageDrain(void) {
-}
-static inline bool extStorageDelayFreeClient(client *c) {
-    UNUSED(c);
-    return false;
+static inline void extStorageDrain(int dbnum) {
+    UNUSED(dbnum);
 }
 static inline extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
     UNUSED(db);
     UNUSED(key);
     UNUSED(entry);
     return EXT_STORAGE_EXPIRE_NOW;
+}
+static inline bool extStorageBlockExpiredDelete(client *c) {
+    UNUSED(c);
+    return false;
+}
+static inline void extStorageKeyRemoved(serverDb *db, robj *val) {
+    UNUSED(db);
+    UNUSED(val);
 }
 
 #endif /* USE_EXT_STORAGE */

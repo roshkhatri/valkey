@@ -93,7 +93,7 @@ foreach {engine module} $storage_engines {
             assert_equal [string repeat h 1000] [r get held]
         } {} {needs:debug}
 
-        test "$engine: a DEL waits for its delete, and a GET on the key waits for the DEL" {
+        test "$engine: DEL removes the key before the engine's completion is polled" {
             r flushall
             r set k [string repeat x 1000]
             r debug ext-storage spill k
@@ -101,19 +101,26 @@ foreach {engine module} $storage_engines {
             # The paused foreground holds the delete's completion.
             r debug ext-storage pause-foreground 1
             set rd_del [valkey_deferring_client]
-            set rd_get [valkey_deferring_client]
-            $rd_del del k
-            wait_for_blocked_clients_count 1
-            $rd_get get k
-            wait_for_blocked_clients_count 2
-            assert_equal 1 [ext_info num_items_deleting_from_storage]
+            set failed [catch {
+                $rd_del del k
+                wait_for_condition 100 50 {
+                    [r dbsize] == 0 && [ext_info num_keys_pending_deletion] == 1
+                } else {
+                    fail "DEL waited for storage completion"
+                }
+                assert_equal 1 [$rd_del read]
+                assert_equal 1 [ext_info num_items_deleting_from_storage]
+                assert_equal {} [r get k]
+            } err opts]
             r debug ext-storage pause-foreground 0
-            wait_for_blocked_clients_count 0
-            assert_equal 1 [$rd_del read]
-            assert_equal {} [$rd_get read]
             $rd_del close
-            $rd_get close
-            assert_equal 0 [r dbsize]
+            if {$failed} {return -options $opts $err}
+            wait_for_condition 100 50 {
+                [ext_info num_keys_pending_deletion] == 0
+            } else {
+                fail "delete completion did not release the key name"
+            }
+            assert_equal 0 [ext_info num_items_deleting_from_storage]
         } {} {needs:debug}
 
         if {$module ne {}} {
