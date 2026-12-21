@@ -495,6 +495,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
     hashtablePosition pos;
     void **ref = kvstoreHashtableTwoPhasePopFindRef(db->keys, dict_index, objectGetVal(key), &pos);
     if (ref != NULL) {
+        /* TODO(#64): snapshots do not yet serialize keys on flash. */
         bgIteration_keyDelete(db->id, (sds)objectGetVal(key));
         hotkeysRecordDelete(key, db->id, flags);
 
@@ -527,6 +528,7 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
             dbUntrackKeyWithVolatileItems(db, val);
         }
 
+        extStorageKeyRemoved(db, val);
         /* A value on flash is NULL, so lazy free can't size it. */
         if (async && extStorageIsMemoryOnly(val)) {
             freeObjAsync(key, val, db->id);

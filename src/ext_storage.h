@@ -86,7 +86,9 @@ bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 /* Waits for every spill and delete in flight to finish. Any DEBUG pause is
  * lifted first. */
 void extStorageDrain(void);
-bool extStorageDelayFreeClient(client *c);
+
+/* Queues the flash erase of a key that has been removed from the DB. */
+void extStorageKeyRemoved(serverDb *db, robj *val);
 
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */
 bool extStorageSpillPolicyConflicts(void);
@@ -109,9 +111,9 @@ static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
 }
 static inline void extStorageDrain(void) {
 }
-static inline bool extStorageDelayFreeClient(client *c) {
-    UNUSED(c);
-    return false;
+static inline void extStorageKeyRemoved(serverDb *db, robj *val) {
+    UNUSED(db);
+    UNUSED(val);
 }
 
 #endif /* USE_EXT_STORAGE */

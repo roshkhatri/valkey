@@ -28,7 +28,7 @@ extern "C" {
 #include "storage/storage.h"
 #include "storage/storage_flashcache.h"
 #include "storage/storage_mock.h"
-void submitRequest(int dbid, robj *o, bool is_delete);
+void submitFetchOrDefer(int dbid, robj *o);
 extern hashtableType commandSetType;
 void streamFreeCG(streamCG *cg);
 void createSharedObjects(void);
@@ -2411,7 +2411,7 @@ class FetchCompletionTest : public SpillSelectTest {
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry, int dbid = 0) {
-        submitRequest(dbid, entry, false);
+        submitFetchOrDefer(dbid, entry);
     }
 
     /* Queues spills until the storage engine refuses one, so the next request
@@ -3183,6 +3183,26 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchWaitsForTheFetch) {
     server.clients_index = NULL;
 }
 
+TEST_F(BlockClientTest, ADetachedDeleteReservesTheNameUntilItsCompletionIsPolled) {
+    addFlashKey("a");
+    client *del = makeClient("del a");
+    ASSERT_FALSE(extStorageBlockClientIfRequired(del));
+    ASSERT_EQ(dbSyncDelete(del->db, del->argv[1]), 1);
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+
+    robj *replacement = addRawKey("a");
+    ASSERT_EQ(storageMockRunIo(1), 1); /* The erase is done, but its result is unpolled. */
+    int dbid;
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), nullptr);
+    EXPECT_EQ(extStorageSpillItem(0, replacement), STORAGE_WOULDBLOCK);
+
+    extStorageBeforeSleep();
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), replacement);
+    spill(replacement);
+}
+
 /* ---------------------------------------------------------------------------
  * DEBUG EXT-STORAGE SPILL on keys in flight
  * ---------------------------------------------------------------------------*/
@@ -3581,7 +3601,7 @@ class ExtStoragePauseTest : public SpillSelectTest, public ::testing::WithParamI
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry) {
-        submitRequest(0, entry, false);
+        submitFetchOrDefer(0, entry);
     }
 
     /* Checks the 200-byte value from addRawKey is back in memory. */
