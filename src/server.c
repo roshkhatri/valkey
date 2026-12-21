@@ -4172,6 +4172,13 @@ int incrCommandStatsOnError(struct serverCommand *cmd, int flags) {
 void call(client *c, int flags) {
     if (bgIteration_blockClientIfRequired(c)) return;
 
+    const ustime_t call_timer = ustime();
+    enterExecutionUnit(1, call_timer);
+    if (extStorageBlockExpiredDelete(c)) {
+        exitExecutionUnit();
+        return;
+    }
+
     server.in_call++;
 
     long long dirty;
@@ -4216,9 +4223,6 @@ void call(client *c, int flags) {
     dirty = server.dirty;
     long long old_primary_repl_offset = server.primary_repl_offset;
     incrCommandStatsOnError(NULL, 0);
-
-    const ustime_t call_timer = ustime();
-    enterExecutionUnit(1, call_timer);
 
     /* setting the CLIENT_EXECUTING_COMMAND flag so we will avoid
      * sending client side caching message in the middle of a command reply.

@@ -1268,10 +1268,10 @@ static bool isDeleteWithoutValue(client *c) {
     return !c->flag.multi && !mustObeyClient(c);
 }
 
-/* A TTL can pass between the command guard and call(). Check DEL's whole
- * argument list using the same snapshot that delGenericCommand uses. */
+/* Check DEL's whole argument list using the snapshot that the command uses. */
 bool extStorageBlockExpiredDelete(client *c) {
-    if (!ext_storage.open || !c->conn || c->flag.module || c->flag.script ||
+    if (!ext_storage.open || server.execution_nesting != 1 || !c->flag.pending_command || !c->conn ||
+        c->flag.module || c->flag.script || c->flag.deny_blocking || server.lazy_expire_disabled ||
         !isDeleteWithoutValue(c) || getExpirationPolicyWithFlags(0) != POLICY_DELETE_EXPIRED) {
         return false;
     }

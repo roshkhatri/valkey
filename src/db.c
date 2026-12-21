@@ -701,11 +701,6 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
 
-    /* The storage engine may still be reading values that are about to be
-     * freed, and deletes in flight still hold their keys.
-     * TODO(#51): values on flash are not deleted from the storage engine. */
-    extStorageDrain(dbnum);
-
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
 
@@ -722,7 +717,10 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
         clusterHandleFlushDuringSlotMigration();
     }
 
-    /* Empty the database structure. */
+    /* Drain references taken before and during the flush callbacks before
+     * handing the old entries to lazy free.
+     * TODO(#51): values on flash are not deleted from the storage engine. */
+    extStorageDrain(dbnum);
     removed = emptyDbStructure(server.db, dbnum, async, callback);
 
     if (hotkeysEnabled()) {
@@ -925,7 +923,6 @@ void flushallCommand(client *c) {
 
 /* This command implements DEL and UNLINK. */
 void delGenericCommand(client *c, int lazy) {
-    if (extStorageBlockExpiredDelete(c)) return;
     int numdel = 0, j;
 
     for (j = 1; j < c->argc; j++) {
