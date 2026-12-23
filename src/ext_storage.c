@@ -60,6 +60,10 @@ typedef struct extStorageStats {
     uint64_t total_num_items_deleted;
     /* Deletes the storage engine accepted whose completion is not handled yet. */
     uint64_t num_items_deleting;
+    /* Expiry attempts skipped because a spill, fetch or delete of the key was in flight. */
+    uint64_t total_num_expiry_skipped_in_transit;
+    /* Expiry attempts skipped because the storage engine's queue was full. */
+    uint64_t total_num_expiry_skipped_queue_full;
     /* Fetches the storage engine accepted whose completion is not handled yet. */
     uint64_t num_items_fetching;
     /* Fetches that completed with an error. */
@@ -72,12 +76,27 @@ typedef struct extStorageStats {
     uint64_t total_num_keep_awake_wakeups;
 } extStorageStats;
 
+typedef enum {
+    REQUEST_FETCH,
+    REQUEST_DETACHED_DELETE,
+    REQUEST_EXPIRE,
+} requestKind;
+
 /* A fetch or a delete waiting for a queue slot. */
 typedef struct deferredRequest {
     int dbid;
     robj *entry;    /* Referenced until the request is submitted or dropped. */
     mstime_t since; /* When a fetch started waiting. */
+    requestKind kind;
 } deferredRequest;
+
+/* A submitted flash delete. Only expiry needs further keyspace work. */
+typedef struct deleteRequest {
+    storageRequestContext request;
+    int dbid;
+    requestKind kind;
+} deleteRequest;
+static_assert(offsetof(deleteRequest, request) == 0, "deleteRequest is cast from its storageRequestContext");
 
 /* The queued or submitted delete holds a reference to the old entry. Compare
  * key names by bytes so a replacement in the same DB cannot spill until the
@@ -122,8 +141,10 @@ typedef struct extStorageContext {
     spillAccount spill_account;
     list *deferred_fetches;
     list *deferred_deletes;
+    /* Expiry deletes whose flash records are gone, pending main-thread expiry. */
+    list *completed_expiries;
     bool retry_delete_next;
-    /* One set per DB, from logical unlink through successful flash completion. */
+    /* Storage identities reserved until their flash erases complete. */
     hashtable **pending_deletes;
     uint32_t num_databases;
 } extStorageContext;
@@ -406,6 +427,7 @@ void extStorageInit(void) {
     ext_storage.stats = (extStorageStats){0};
     ext_storage.deferred_fetches = listCreate();
     ext_storage.deferred_deletes = listCreate();
+    ext_storage.completed_expiries = listCreate();
     ext_storage.retry_delete_next = false;
     ext_storage.num_databases = cfg.num_databases;
     ext_storage.pending_deletes = zcalloc(sizeof(hashtable *) * cfg.num_databases);
@@ -422,12 +444,24 @@ static void spillComplete(const storageCompletion *comp);
 static void handleGetCompletion(const storageCompletion *completion);
 static void retryDeferredRequests(bool deletes_only);
 static void dropDeferredFetch(listNode *ln);
-static storageStatus submitDelete(int dbid, robj *entry);
+static storageStatus submitDelete(int dbid, robj *entry, requestKind kind);
 static mstime_t oldestDeferredFetchMs(void);
 storageState getStorageState(const robj *o);
 void setStorageState(robj *o, storageState state);
 
-/* Keep the old entry alive until its key name is removed from the set. */
+static void freeDeleteRequest(deleteRequest *req) {
+    decrRefCount(req->request.entry);
+    zfree(req);
+}
+
+static void wakeExpiryWaiters(robj *entry) {
+    robj key;
+    initStaticStringObject(key, objectGetKey(entry));
+    unblockClientsInUseOnKey(&key);
+}
+
+/* A completed delete releases its flash identity. Expiry still needs to
+ * remove the linked entry according to the current expiry policy. */
 static void handleDeleteCompletion(const storageCompletion *completion) {
     serverAssert(completion->request != NULL);
     serverAssert(ext_storage.stats.num_items_deleting > 0);
@@ -437,11 +471,58 @@ static void handleDeleteCompletion(const storageCompletion *completion) {
     }
     ext_storage.stats.total_num_items_deleted++;
 
-    robj *entry = completion->request->entry;
+    deleteRequest *req = (deleteRequest *)completion->request;
+    robj *entry = req->request.entry;
     serverAssert(completion->db_id < ext_storage.num_databases);
-    serverAssert(hashtableDelete(ext_storage.pending_deletes[completion->db_id], objectGetKey(entry)));
-    decrRefCount(entry); /* Taken in submitDelete(). */
-    zfree(completion->request);
+    serverAssert((uint32_t)req->dbid == completion->db_id);
+    serverAssert(hashtableDelete(ext_storage.pending_deletes[req->dbid], objectGetKey(entry)));
+
+    if (req->kind == REQUEST_EXPIRE) {
+        if (dbFind(server.db[req->dbid], objectGetKey(entry)) == entry) {
+            serverAssert(getStorageState(entry) == STORAGE_STATE_COPYING_TO_MEMORY);
+            setStorageState(entry, STORAGE_STATE_PENDING_DELETION);
+            listAddNodeTail(ext_storage.completed_expiries, req);
+            return;
+        }
+        wakeExpiryWaiters(entry);
+    }
+    freeDeleteRequest(req);
+}
+
+/* Finish expiry after polling. A notification can run a command that
+ * drains storage and removes other pending expiries. */
+static void finishCompletedExpiries(void) {
+    listNode *ln;
+    while ((ln = listFirst(ext_storage.completed_expiries)) != NULL) {
+        deleteRequest *req = listNodeValue(ln);
+        listDelNode(ext_storage.completed_expiries, ln);
+        serverDb *db = server.db[req->dbid];
+        robj *entry = req->request.entry;
+        if (dbFind(db, objectGetKey(entry)) == entry) {
+            robj key;
+            initStaticStringObject(key, objectGetKey(entry));
+            enterExecutionUnit(1, 0);
+            if (expireIfNeeded(db, &key, entry, 0) == KEY_DELETED) server.dirty++;
+            exitExecutionUnit();
+            postExecutionUnitOperations();
+        }
+        wakeExpiryWaiters(entry);
+        freeDeleteRequest(req);
+    }
+}
+
+/* Release references before the DB's entries can be freed on another
+ * thread. An unaffected DB still finishes its expiries before sleep. */
+static void discardCompletedExpiries(int dbnum) {
+    listIter iter;
+    listNode *ln;
+    listRewind(ext_storage.completed_expiries, &iter);
+    while ((ln = listNext(&iter)) != NULL) {
+        deleteRequest *req = listNodeValue(ln);
+        if (dbnum != -1 && req->dbid != dbnum) continue;
+        listDelNode(ext_storage.completed_expiries, ln);
+        freeDeleteRequest(req);
+    }
 }
 
 /* Handles one finished request. */
@@ -515,6 +596,7 @@ void extStorageBeforeSleep(void) {
     while (extStoragePollCompletions() == EXT_STORAGE_POLL_BATCH &&
            getMonotonicUs() - start < EXT_STORAGE_DRAIN_BUDGET_US) {
     }
+    finishCompletedExpiries();
     retryDeferredRequests(false); /* fetches and deletes */
     spillIfOverMaxmemory();
     debugServerAssert(ext_storage.is_keep_awake_running || !extStorageHasRequestsInFlight());
@@ -580,6 +662,8 @@ void extStorageDeinit(void) {
     ext_storage.engine = NULL;
     listRelease(ext_storage.deferred_fetches);
     listRelease(ext_storage.deferred_deletes);
+    discardCompletedExpiries(-1);
+    listRelease(ext_storage.completed_expiries);
     for (uint32_t i = 0; i < ext_storage.num_databases; i++) {
         hashtable *pending = ext_storage.pending_deletes[i];
         if (pending) hashtableRelease(pending);
@@ -660,6 +744,8 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_total_num_items_fetched_from_storage:%llu\r\n"
                         "ext_storage_total_num_items_deleted_from_storage:%llu\r\n"
                         "ext_storage_num_items_deleting_from_storage:%llu\r\n"
+                        "ext_storage_total_num_expiry_skipped_in_transit:%llu\r\n"
+                        "ext_storage_total_num_expiry_skipped_queue_full:%llu\r\n"
                         "ext_storage_num_keys_pending_deletion:%llu\r\n"
                         "ext_storage_num_items_fetching_from_storage:%llu\r\n"
                         "ext_storage_total_num_fetch_errors:%llu\r\n"
@@ -683,6 +769,8 @@ sds extStorageInfoString(sds info) {
                         (unsigned long long)st->total_num_items_fetched,
                         (unsigned long long)st->total_num_items_deleted,
                         (unsigned long long)st->num_items_deleting,
+                        (unsigned long long)st->total_num_expiry_skipped_in_transit,
+                        (unsigned long long)st->total_num_expiry_skipped_queue_full,
                         (unsigned long long)(st->num_items_deleting + listLength(ext_storage.deferred_deletes)),
                         (unsigned long long)st->num_items_fetching,
                         (unsigned long long)st->total_num_fetch_errors,
@@ -794,14 +882,18 @@ void setStorageState(robj *o, storageState state) {
 /* True when the value of 'o' may be moved to the storage engine. The value
  * must still be in memory and be the only reference to its allocation.
  * Embedded strings and INT encodings have no separate allocation to free.
- * Module values have no serializer yet (#81). A key with a TTL, or a hash with
- * field expirations, stays in DRAM because expiry deletes and changes values
- * without checking where they are.
- * TODO(#57): spill them once expiry handles keys on flash. */
+ * Module values have no serializer yet (#81).
+ * An expired key stays in memory, since expiry frees it there.
+ * TODO(#74): a replica keeps keys with a TTL in memory, since the primary's DEL
+ * for a key on flash would block the primary's client. A primary demoted by
+ * failover keeps its keys with a TTL on flash, so that DEL crashes it.
+ * TODO(hash field TTL spill issue not filed yet): a hash with field expirations
+ * stays in memory, since field expiry reads and changes the value. */
 static bool isSpillCandidate(const robj *o) {
     if (!extStorageIsMemoryOnly(o) || o->hasembval || objectGetRefcount(o) != 1) return false;
     if (objectGetEncoding(o) == OBJ_ENCODING_INT || objectGetType(o) == OBJ_MODULE) return false;
-    if (objectGetExpire(o) != EXPIRY_NONE) return false;
+    mstime_t expire = objectGetExpire(o);
+    if (expire != EXPIRY_NONE && (server.primary_host || timestampIsExpired(expire))) return false;
     return !(objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields((robj *)o));
 }
 
@@ -977,14 +1069,16 @@ static storageStatus submitFetch(int dbid, robj *o) {
     return STORAGE_OK;
 }
 
-/* Holds a reference while waiting for a slot. Mark deferred fetches as in
+/* Holds a reference while waiting for a slot. Mark linked entries as in
  * progress so a later command waits behind them. */
-static void deferRequest(int dbid, robj *o, bool is_delete) {
+static void deferRequest(int dbid, robj *o, requestKind kind) {
     deferredRequest *df = zcalloc(sizeof(*df));
     df->dbid = dbid;
     df->entry = o;
     incrRefCount(o); /* Released when the request is submitted or dropped. */
-    if (is_delete) {
+    df->kind = kind;
+    if (kind != REQUEST_FETCH) {
+        if (kind == REQUEST_EXPIRE) setStorageState(o, STORAGE_STATE_COPYING_TO_MEMORY);
         listAddNodeTail(ext_storage.deferred_deletes, df);
         ext_storage.stats.total_num_deletes_deferred++;
         extStorageKeepAwake();
@@ -999,7 +1093,7 @@ static void deferRequest(int dbid, robj *o, bool is_delete) {
 void submitFetchOrDefer(int dbid, robj *o) {
     serverAssert(getStorageState(o) == STORAGE_STATE_ONLY_FLASH);
     if (listLength(ext_storage.deferred_fetches) || submitFetch(dbid, o) == STORAGE_WOULDBLOCK) {
-        deferRequest(dbid, o, false);
+        deferRequest(dbid, o, REQUEST_FETCH);
     }
 }
 
@@ -1037,7 +1131,7 @@ static void retryDeferredRequests(bool deletes_only) {
         deferredRequest *df = listNodeValue(ln);
         robj *o = df->entry;
         if (is_delete) {
-            if (submitDelete(df->dbid, o) == STORAGE_WOULDBLOCK) return;
+            if (submitDelete(df->dbid, o, df->kind) == STORAGE_WOULDBLOCK) return;
         } else {
             serverDb *db = server.db[df->dbid];
             if (dbFind(db, objectGetKey(o)) != o) {
@@ -1105,20 +1199,58 @@ static void handleGetCompletion(const storageCompletion *completion) {
 /* Most keys a command can have before the key array is allocated on the heap. */
 #define MAX_NUM_KEYS_FOR_STACK_BUFFER 16
 
-static storageStatus submitDelete(int dbid, robj *entry) {
-    storageRequestContext *req = zcalloc(sizeof(*req));
-    req->entry = entry;
+/* Submits the delete of the flash record and holds the entry until completion. */
+static storageStatus submitDelete(int dbid, robj *entry, requestKind kind) {
+    deleteRequest *req = zcalloc(sizeof(*req));
+    req->request.entry = entry;
+    req->dbid = dbid;
+    req->kind = kind;
     sds name = objectGetKey(entry);
-    storageStatus st = ext_storage.engine->del_async((uint32_t)dbid, name, sdslen(name), req);
+    storageStatus st = ext_storage.engine->del_async((uint32_t)dbid, name, sdslen(name), &req->request);
     if (st == STORAGE_WOULDBLOCK) {
         zfree(req);
         return st;
     }
     if (st != STORAGE_OK) serverPanic("Storage engine rejected the delete");
-    incrRefCount(entry); /* Released in handleDeleteCompletion(). */
+    incrRefCount(entry); /* Released in freeDeleteRequest(). */
+    if (kind == REQUEST_EXPIRE) setStorageState(entry, STORAGE_STATE_COPYING_TO_MEMORY);
     ext_storage.stats.num_items_deleting++;
     extStorageKeepAwake();
     return STORAGE_OK;
+}
+
+/* Keep the storage identity reserved until the physical erase completes. */
+static void reserveDelete(int dbid, robj *entry) {
+    serverAssert(dbid >= 0 && (uint32_t)dbid < ext_storage.num_databases);
+    hashtable **pending = &ext_storage.pending_deletes[dbid];
+    if (!*pending) *pending = hashtableCreate(&pendingDeleteSetType);
+    serverAssert(hashtableAdd(*pending, entry));
+}
+
+/* Reads only the entry header. In-flight values stay linked until expiry can
+ * either remove them in memory or erase their flash record first.
+ * TODO(#50): SWAPDB can move a key pending deletion to another db. */
+extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
+    if (!ext_storage.open) return EXT_STORAGE_EXPIRE_NOW;
+    if (entry == NULL) entry = dbFind(db, objectGetVal(key));
+    if (entry == NULL || extStorageIsMemoryOnly(entry)) return EXT_STORAGE_EXPIRE_NOW;
+
+    storageState state = getStorageState(entry);
+    if (state == STORAGE_STATE_PENDING_DELETION) {
+        wakeExpiryWaiters(entry);
+        return EXT_STORAGE_EXPIRE_NOW;
+    }
+    if (state != STORAGE_STATE_ONLY_FLASH) {
+        ext_storage.stats.total_num_expiry_skipped_in_transit++;
+        return EXT_STORAGE_EXPIRE_LATER;
+    }
+    if (!canSubmitDelete() || listLength(ext_storage.deferred_deletes) ||
+        listLength(ext_storage.deferred_fetches) || submitDelete(db->id, entry, REQUEST_EXPIRE) == STORAGE_WOULDBLOCK) {
+        ext_storage.stats.total_num_expiry_skipped_queue_full++;
+        return EXT_STORAGE_EXPIRE_LATER;
+    }
+    reserveDelete(db->id, entry);
+    return EXT_STORAGE_EXPIRE_DELETING;
 }
 
 /* True when the command of 'c' removes its keys without reading them.
@@ -1128,6 +1260,38 @@ static storageStatus submitDelete(int dbid, robj *entry) {
 static bool isDeleteWithoutValue(client *c) {
     if (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand) return false;
     return !c->flag.multi && !mustObeyClient(c);
+}
+
+/* Check DEL's whole argument list using the snapshot that the command uses. */
+bool extStorageBlockExpiredDelete(client *c) {
+    if (!ext_storage.open || server.execution_nesting != 1 || !c->flag.pending_command || !c->conn ||
+        c->flag.module || c->flag.script || c->flag.deny_blocking || server.lazy_expire_disabled ||
+        !isDeleteWithoutValue(c) || getExpirationPolicyWithFlags(0) != POLICY_DELETE_EXPIRED) {
+        return false;
+    }
+    robj *stackbuf[MAX_NUM_KEYS_FOR_STACK_BUFFER];
+    robj **keys = stackbuf;
+    int count = 0;
+    for (int i = 1; i < c->argc; i++) {
+        robj *key = c->argv[i];
+        robj *entry = dbFind(c->db, objectGetVal(key));
+        if (!entry || !timestampIsExpired(objectGetExpire(entry))) continue;
+
+        storageState state = getStorageState(entry);
+        if (state == STORAGE_STATE_ONLY_MEMORY || state == STORAGE_STATE_PENDING_DELETION) continue;
+        if (state == STORAGE_STATE_ONLY_FLASH && extStorageTryExpire(c->db, key, entry) == EXT_STORAGE_EXPIRE_LATER) {
+            reserveDelete(c->db->id, entry);
+            deferRequest(c->db->id, entry, REQUEST_EXPIRE);
+        }
+        if (count == MAX_NUM_KEYS_FOR_STACK_BUFFER) {
+            keys = zmalloc(sizeof(*keys) * (c->argc - 1));
+            memcpy(keys, stackbuf, sizeof(stackbuf));
+        }
+        keys[count++] = key;
+    }
+    if (count) blockClientInUseOnKeys(c, count, keys);
+    if (keys != stackbuf) zfree(keys);
+    return count != 0;
 }
 
 /* Returns true if the client was blocked and the command must not run now.
@@ -1161,6 +1325,9 @@ bool extStorageBlockClientIfRequired(client *c) {
         case STORAGE_STATE_COPYING_TO_MEMORY:
             /* A spill or fetch is underway. Any command on the key,
              * including a DEL behind a GET, waits for it. */
+            break;
+        case STORAGE_STATE_PENDING_DELETION:
+            if (is_delete) continue;
             break;
         case STORAGE_STATE_NUM_STATES: serverPanic("Invalid storage state");
         }
@@ -1208,8 +1375,6 @@ bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     return true;
 }
 
-/* Lift DEBUG pauses so the storage engine can finish spills and pending deletes.
- * Blocked clients then retry against the flushed or replaced databases. */
 void extStorageDrain(void) {
     if (!ext_storage.open) return;
     if (ext_storage.is_foreground_paused || ext_storage.is_background_paused) {
@@ -1222,19 +1387,22 @@ void extStorageDrain(void) {
         extStoragePollCompletions();
         retryDeferredRequests(true);
     }
+}
+
+void extStorageDrainForDbReplacement(int dbnum) {
+    if (!ext_storage.open) return;
+    extStorageDrain();
+    discardCompletedExpiries(dbnum);
     unblockClientsInUseOnAllKeys();
 }
 
 void extStorageKeyRemoved(serverDb *db, robj *val) {
     if (!ext_storage.open || getStorageState(val) != STORAGE_STATE_ONLY_FLASH) return;
     int dbid = db->id;
-    serverAssert(dbid >= 0 && (uint32_t)dbid < ext_storage.num_databases);
-    hashtable **pending = &ext_storage.pending_deletes[dbid];
-    if (!*pending) *pending = hashtableCreate(&pendingDeleteSetType);
-    serverAssert(hashtableAdd(*pending, val));
+    reserveDelete(dbid, val);
     if (listLength(ext_storage.deferred_deletes) || listLength(ext_storage.deferred_fetches) ||
-        !canSubmitDelete() || submitDelete(dbid, val) == STORAGE_WOULDBLOCK) {
-        deferRequest(dbid, val, true);
+        !canSubmitDelete() || submitDelete(dbid, val, REQUEST_DETACHED_DELETE) == STORAGE_WOULDBLOCK) {
+        deferRequest(dbid, val, REQUEST_DETACHED_DELETE);
     }
 }
 

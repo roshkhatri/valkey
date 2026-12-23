@@ -24,6 +24,13 @@ static inline bool extStorageThrottleBandIsValid(void) {
             server.ext_storage_throttle_start_percent < server.ext_storage_throttle_max_percent);
 }
 
+/* Result of extStorageTryExpire() for an expired key. */
+typedef enum {
+    EXT_STORAGE_EXPIRE_NOW,      /* The key can be deleted now. */
+    EXT_STORAGE_EXPIRE_DELETING, /* This call started the delete of its flash record. */
+    EXT_STORAGE_EXPIRE_LATER,    /* Nothing was started. Try again later. */
+} extStorageExpireResult;
+
 #ifdef USE_EXT_STORAGE
 
 #include "storage/storage.h"
@@ -83,9 +90,19 @@ bool extStorageBlockClientIfRequired(client *c);
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 
-/* Waits for every spill and delete in flight to finish. Any DEBUG pause is
- * lifted first. */
+/* Waits for spills and flash deletes to finish. Any DEBUG pause is lifted first. */
 void extStorageDrain(void);
+
+/* Drains storage and releases expiry references for the DB about to be replaced.
+ * A dbnum of -1 replaces all DBs. */
+void extStorageDrainForDbReplacement(int dbnum);
+
+/* Starts expiry for a key on flash and removes it after the erase. Either
+ * key or entry may be NULL, but not both. */
+extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry);
+
+/* Starts expiry for DEL keys by the command's own time snapshot. */
+bool extStorageBlockExpiredDelete(client *c);
 
 /* Schedules a flash delete for an unlinked key. */
 void extStorageKeyRemoved(serverDb *db, robj *val);
@@ -110,6 +127,19 @@ static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     return true;
 }
 static inline void extStorageDrain(void) {
+}
+static inline void extStorageDrainForDbReplacement(int dbnum) {
+    UNUSED(dbnum);
+}
+static inline extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry) {
+    UNUSED(db);
+    UNUSED(key);
+    UNUSED(entry);
+    return EXT_STORAGE_EXPIRE_NOW;
+}
+static inline bool extStorageBlockExpiredDelete(client *c) {
+    UNUSED(c);
+    return false;
 }
 static inline void extStorageKeyRemoved(serverDb *db, robj *val) {
     UNUSED(db);
