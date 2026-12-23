@@ -1253,13 +1253,16 @@ extStorageExpireResult extStorageTryExpire(serverDb *db, robj *key, robj *entry)
     return EXT_STORAGE_EXPIRE_DELETING;
 }
 
+static bool isDeleteCommand(const client *c) {
+    return c->cmd->proc == delCommand || c->cmd->proc == unlinkCommand;
+}
+
 /* True when the command of 'c' removes its keys without reading them.
  * TODO(#45): a DEL queued in MULTI fetches, since the transaction may not run.
  * TODO(#74): the primary's DEL of a key on flash fetches, which blocks the
  * primary's client. */
 static bool isDeleteWithoutValue(client *c) {
-    if (c->cmd->proc != delCommand && c->cmd->proc != unlinkCommand) return false;
-    return !c->flag.multi && !mustObeyClient(c);
+    return isDeleteCommand(c) && !c->flag.multi && !mustObeyClient(c);
 }
 
 /* Check DEL's whole argument list using the snapshot that the command uses. */
@@ -1294,7 +1297,40 @@ bool extStorageBlockExpiredDelete(client *c) {
     return count != 0;
 }
 
-/* Returns true if the client was blocked and the command must not run now.
+/* These read-only commands can rely on normal lookup to hide an expired key.
+ * MEMORY USAGE reads the entry directly and needs its own completed-state check. */
+static bool canReadExpiredKeyAsMissing(const client *c) {
+    return (c->cmd->flags & CMD_READONLY) && !(c->cmd->flags & CMD_MODULE) &&
+           c->cmd->group != COMMAND_GROUP_SCRIPTING && c->cmd->proc != memoryCommand &&
+           (server.primary_host || !server.import_mode);
+}
+
+static bool canAccessCompletedExpiry(client *c) {
+    if (c->flag.primary) return !c->flag.multi && isDeleteCommand(c);
+    if (mustObeyClient(c)) return false;
+    if (isDeleteWithoutValue(c) || canReadExpiredKeyAsMissing(c) || c->cmd->proc == memoryCommand) return true;
+    /* SET's write lookup can finish expiry before adding the replacement. */
+    return c->cmd->proc == setCommand && !c->flag.multi && !server.lazy_expire_disabled &&
+           (!server.primary_host || !server.repl_replica_ro) &&
+           getExpirationPolicyWithFlags(EXPIRE_FORCE_DELETE_EXPIRED) == POLICY_DELETE_EXPIRED;
+}
+
+static void handleUnavailableCompletedExpiry(client *c) {
+    if (c->flag.primary) {
+        /* This stream may still need the old value. Do not acknowledge a command we
+         * cannot apply, or reuse this connection for partial resynchronization. */
+        serverLog(LL_WARNING, "Cannot apply replicated %s after a flash expiry delete. A full resync is required.",
+                  c->cmd->fullname);
+        c->flag.dont_cache_primary = 1;
+        freeClientAsync(c);
+    } else if (!mustObeyClient(c) && isPausedActions(PAUSE_ACTION_EXPIRE)) {
+        blockPostponeClient(c);
+    } else {
+        rejectCommandFormat(c, 0, "-INUSE Key value has been deleted from flash");
+    }
+}
+
+/* Returns true when the command cannot run now.
  * TODO(#45): keys fetched while a MULTI command is queued can be spilled again
  * before EXEC, which has no keys of its own to block on. */
 bool extStorageBlockClientIfRequired(client *c) {
@@ -1310,6 +1346,7 @@ bool extStorageBlockClientIfRequired(client *c) {
     robj **keys = numkeys <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * numkeys);
     int n = 0;
     bool is_delete = isDeleteWithoutValue(c);
+    bool unavailable = false;
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));
@@ -1327,17 +1364,23 @@ bool extStorageBlockClientIfRequired(client *c) {
              * including a DEL behind a GET, waits for it. */
             break;
         case STORAGE_STATE_PENDING_DELETION:
-            if (is_delete) continue;
+            if (canAccessCompletedExpiry(c)) continue;
+            unavailable = true;
             break;
         case STORAGE_STATE_NUM_STATES: serverPanic("Invalid storage state");
         }
+        if (unavailable) break;
         keys[n++] = key;
     }
-    if (n > 0) blockClientInUseOnKeys(c, n, keys); /* All the keys that spilled. */
+    if (unavailable) {
+        handleUnavailableCompletedExpiry(c);
+    } else if (n > 0) {
+        blockClientInUseOnKeys(c, n, keys);
+    }
 
     if (keys != stackbuf) zfree(keys);
     getKeysFreeResult(&result);
-    return n > 0;
+    return unavailable || n > 0;
 }
 
 /* Keys spilled per call, to bound the time spent selecting. */
@@ -1397,7 +1440,12 @@ void extStorageDrainForDbReplacement(int dbnum) {
 }
 
 void extStorageKeyRemoved(serverDb *db, robj *val) {
-    if (!ext_storage.open || getStorageState(val) != STORAGE_STATE_ONLY_FLASH) return;
+    if (!ext_storage.open) return;
+    if (extStorageIsFlashDeleteComplete(val)) {
+        wakeExpiryWaiters(val);
+        return;
+    }
+    if (getStorageState(val) != STORAGE_STATE_ONLY_FLASH) return;
     int dbid = db->id;
     reserveDelete(dbid, val);
     if (listLength(ext_storage.deferred_deletes) || listLength(ext_storage.deferred_fetches) ||

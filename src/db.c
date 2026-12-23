@@ -100,8 +100,11 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         int expire_flags = 0;
         if (flags & LOOKUP_WRITE && !is_ro_replica) expire_flags |= EXPIRE_FORCE_DELETE_EXPIRED;
         if (flags & LOOKUP_NOEXPIRE) expire_flags |= EXPIRE_AVOID_DELETE_EXPIRED;
-        if (expireIfNeededWithDictIndex(db, key, val, expire_flags, dict_index) != KEY_VALID) {
-            /* The key is no longer valid. */
+        if (expireIfNeededWithDictIndex(db, key, val, expire_flags, dict_index) != KEY_VALID ||
+            (!(flags & LOOKUP_WRITE) && extStorageIsFlashDeleteComplete(val) &&
+             (!server.current_client || !mustObeyClient(server.current_client)))) {
+            /* An expired value already deleted from flash is unavailable to local reads,
+             * including reads made while lazy expiry is disabled. */
             val = NULL;
         }
     }
@@ -2197,7 +2200,7 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
 static int objectIsExpired(robj *val) {
     /* Don't expire anything while loading. It will be done later. */
     if (server.loading) return 0;
-    if (!timestampIsExpired(objectGetExpire(val))) return 0;
+    if (!extStorageIsFlashDeleteComplete(val) && !timestampIsExpired(objectGetExpire(val))) return 0;
     if (server.primary_host == NULL && server.import_mode) {
         if (server.current_client && server.current_client->flag.import_source) return 0;
     }

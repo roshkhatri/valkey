@@ -3254,6 +3254,54 @@ TEST_F(BlockClientTest, TheExpiryHookStartsADeleteOnlyForAKeyOnFlash) {
     EXPECT_EQ(tryExpire(queued), EXT_STORAGE_EXPIRE_NOW);
 }
 
+TEST_F(BlockClientTest, CompletedFlashExpiryKeepsReplicaMetadataUntilTheUpstreamDelete) {
+    robj *a = addExpiredFlashKey("a");
+    robj *b = addExpiredFlashKey("b");
+    ASSERT_EQ(extStorageTryExpire(server.db[0], NULL, a), EXT_STORAGE_EXPIRE_DELETING);
+    ASSERT_EQ(extStorageTryExpire(server.db[0], NULL, b), EXT_STORAGE_EXPIRE_DELETING);
+
+    startKeyDeletes();
+    char primary_host[] = "upstream";
+    server.primary_host = primary_host;
+    extStorageBeforeSleep();
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 2u);
+    EXPECT_TRUE(keyExists("a"));
+    EXPECT_TRUE(keyExists("b"));
+
+    client *get = makeClient("get a");
+    server.current_client = get;
+    bool blocked = extStorageBlockClientIfRequired(get);
+    EXPECT_FALSE(blocked);
+    if (blocked) unblockClient(get, 0);
+    EXPECT_EQ(lookupKeyRead(get->db, get->argv[1]), nullptr);
+    server.current_client = NULL;
+    EXPECT_TRUE(keyExists("a"));
+
+    const char *commands[] = {"del a", "unlink b"};
+    for (int i = 0; i < 2; i++) {
+        client *upstream = makeClient(commands[i]);
+        upstream->flag.primary = 1;
+        server.current_client = upstream;
+        blocked = extStorageBlockClientIfRequired(upstream);
+        EXPECT_FALSE(blocked) << commands[i];
+        if (blocked) {
+            unblockClient(upstream, 0);
+        } else {
+            upstream->cmd->proc(upstream);
+        }
+        server.current_client = NULL;
+    }
+
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_FALSE(keyExists("b"));
+    EXPECT_EQ(numFetched(), 0u);
+    EXPECT_EQ(numFetching(), 0u);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 2u);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    server.primary_host = NULL;
+    endKeyDeletes();
+}
+
 TEST_F(BlockClientTest, ADetachedDeleteReservesTheNameUntilItsCompletionIsPolled) {
     addFlashKey("a");
     client *del = makeClient("del a");

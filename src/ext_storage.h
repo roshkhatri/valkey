@@ -84,7 +84,12 @@ static inline bool extStorageIsMemoryOnly(const robj *o) {
     return o->storage_state == STORAGE_STATE_ONLY_MEMORY;
 }
 
-/* Starts fetches for spilled keys and blocks the client. Returns true if blocked. */
+/* True after a flash expiry delete completes while the entry is still linked. */
+static inline bool extStorageIsFlashDeleteComplete(const robj *o) {
+    return o->storage_state == STORAGE_STATE_PENDING_DELETION;
+}
+
+/* Returns true when storage handling prevents the command from running now. */
 bool extStorageBlockClientIfRequired(client *c);
 
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
@@ -121,6 +126,10 @@ static inline bool extStorageSpillPolicyConflicts(void) {
 static inline bool extStorageIsMemoryOnly(const robj *o) {
     UNUSED(o);
     return true;
+}
+static inline bool extStorageIsFlashDeleteComplete(const robj *o) {
+    UNUSED(o);
+    return false;
 }
 static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     UNUSED(mem_tofree);

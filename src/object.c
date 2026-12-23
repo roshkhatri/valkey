@@ -33,6 +33,7 @@
 #include "ordered_index.h"
 #include "serverassert.h"
 #include "functions.h"
+#include "ext_storage.h"
 #include "intset.h" /* Compact integer set structure */
 #include "util.h"
 #include "vset.h"
@@ -1934,7 +1935,7 @@ void memoryCommand(client *c) {
             }
         }
         robj *obj = dbFind(c->db, objectGetVal(c->argv[2]));
-        if (obj == NULL) {
+        if (obj == NULL || extStorageIsFlashDeleteComplete(obj)) {
             addReplyNull(c);
             return;
         }
