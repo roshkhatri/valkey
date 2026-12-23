@@ -1602,6 +1602,18 @@ void renamenxCommand(client *c) {
     renameGenericCommand(c, 1);
 }
 
+/* A write lookup may see an expired flash key as missing while its entry is
+ * still linked. Reject cross-DB operations before either lookup can expire a key. */
+static bool rejectTieredCrossDbOperation(client *c, serverDb *dst, robj *key, robj *newkey) {
+    if (!extStorageIsActive() || c->db == dst) return false;
+    robj *source = dbFind(c->db, objectGetVal(key));
+    if (source == NULL) return false;
+    robj *target = dbFind(dst, objectGetVal(newkey));
+    if (extStorageIsMemoryOnly(source) && (target == NULL || extStorageIsMemoryOnly(target))) return false;
+    addReplyError(c, "cross-DB operation on a tiered key is not supported");
+    return true;
+}
+
 void moveCommand(client *c) {
     robj *o;
     serverDb *src, *dst;
@@ -1644,6 +1656,8 @@ void moveCommand(client *c) {
         addReplyErrorObject(c, shared.sameobjecterr);
         return;
     }
+
+    if (rejectTieredCrossDbOperation(c, dst, c->argv[1], c->argv[1])) return;
 
     /* Check if the element exists and get a reference */
     o = lookupKeyWrite(c->db, c->argv[1]);
@@ -1718,6 +1732,8 @@ void copyCommand(client *c) {
         addReplyErrorObject(c, shared.sameobjecterr);
         return;
     }
+
+    if (rejectTieredCrossDbOperation(c, dst, key, newkey)) return;
 
     /* Check if the element exists and get a reference */
     o = lookupKeyRead(c->db, key);
@@ -2210,8 +2226,8 @@ static int objectIsExpired(robj *val) {
 static int keyIsExpiredWithDictIndexImpl(serverDb *db, robj *key, int dict_index) {
     /* Don't expire anything while loading. It will be done later. */
     if (server.loading) return 0;
-    mstime_t when = getExpireWithDictIndex(db, key, dict_index);
-    return timestampIsExpired(when) ? 1 : 0;
+    robj *val = dbFindExpiresWithDictIndex(db, objectGetVal(key), dict_index);
+    return val && (extStorageIsFlashDeleteComplete(val) || timestampIsExpired(objectGetExpire(val)));
 }
 
 /* Check if the key is expired. */

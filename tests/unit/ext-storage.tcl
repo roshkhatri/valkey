@@ -957,6 +957,34 @@ if {$tiering_built} {
             if {$failed} {return -options $opts $err}
         }
 
+        test "MOVE and COPY preserve both databases when the destination is tiered ($engine)" {
+            r flushall
+            set value [string repeat x 1000]
+            r mset move-key move-source copy-src copy-source
+            r select 10
+            r mset move-key $value copy-dst $value
+            r debug ext-storage spill move-key
+            wait_for_flash move-key
+            r debug ext-storage pause-foreground 1
+            set failed [catch {
+                r debug ext-storage spill copy-dst
+                r select 9
+                set unsupported {ERR cross-DB operation on a tiered key is not supported}
+                assert_error $unsupported {r move move-key 10}
+                assert_error $unsupported {r copy copy-src copy-dst db 10}
+                assert_equal {move-source copy-source} [r mget move-key copy-src]
+            } err opts]
+            r debug ext-storage pause-foreground 0
+            r select 9
+            if {$failed} {return -options $opts $err}
+
+            r select 10
+            set destination [r mget move-key copy-dst]
+            r select 9
+            r flushall
+            assert_equal [list $value $value] $destination
+        } {} {needs:debug singledb:skip}
+
         # Commands still fetch the key first, then upstream expiry deletes it in memory.
         test "A command on an expired key on flash fetches it, then expiry deletes it in memory ($engine)" {
             r flushall
@@ -1138,7 +1166,7 @@ if {$tiering_built} {
             close_replication_stream $repl
         } {} {needs:debug needs:repl}
 
-        test "A delete that finishes during CLIENT PAUSE WRITE removes the key after the pause ($engine)" {
+        test "The first write after CLIENT PAUSE WRITE can replace an expired flash key ($engine)" {
             r flushall
             r debug set-active-expire 0
             set repl [attach_to_replication_stream]
@@ -1161,18 +1189,14 @@ if {$tiering_built} {
                 error $err
             }
             r client unpause
-            # The next expiry removes the key.
+            assert_equal 1 [r incr k]
             r debug set-active-expire 1
-            wait_for_condition 100 50 {
-                [r dbsize] == 0
-            } else {
-                fail_with_state "the key wasn't removed after the pause"
-            }
             r set marker 1
             assert_replication_stream $repl {
                 {select *}
                 {set k *}
                 {unlink k}
+                {incr k}
                 {set marker 1}
             }
             close_replication_stream $repl

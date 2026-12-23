@@ -68,7 +68,7 @@ static double avg_ttl_factor[16] = {0.98, 0.9604, 0.941192, 0.922368, 0.903921, 
 int activeExpireCycleTryExpire(serverDb *db, robj *val, mstime_t now, int didx) {
     mstime_t t = objectGetExpire(val);
     serverAssert(t >= 0);
-    if (now > t) {
+    if (now > t || extStorageIsFlashDeleteComplete(val)) {
         /* A key on flash leaves once its record is deleted from the storage
          * engine. A delete started here counts as expired, so the cycle keeps
          * going. A key already pending deletion, or that can't start one, is

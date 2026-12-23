@@ -11,7 +11,9 @@
 
 #ifdef USE_EXT_STORAGE
 
+#include "bgiteration.h"
 #include "ext_storage.h"
+#include "module.h"
 #include "rdb.h"
 #include "storage/storage_flashcache.h"
 #include "storage/storage_mock.h"
@@ -489,6 +491,24 @@ static void handleDeleteCompletion(const storageCompletion *completion) {
     freeDeleteRequest(req);
 }
 
+/* A completed flash delete can finish during a user write pause when the
+ * unlink has no propagation targets, snapshot iterators, or module callbacks. */
+static bool canFinishExpiryDuringWritePause(void) {
+    if (!isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE) ||
+        getPausedActionsWithPurpose(PAUSE_BY_CLIENT_COMMAND) != PAUSE_ACTIONS_CLIENT_WRITE_SET) {
+        return false;
+    }
+    if (server.cluster_enabled || server.primary_host || server.import_mode || server.loading ||
+        server.lazy_expire_disabled || server.aof_state != AOF_OFF || server.repl_backlog ||
+        listLength(server.replicas) || bgIteration_iterationActive() || moduleCount()) {
+        return false;
+    }
+    for (int purpose = 0; purpose < NUM_PAUSE_PURPOSES; purpose++) {
+        if (purpose != PAUSE_BY_CLIENT_COMMAND && getPausedActionsWithPurpose(purpose)) return false;
+    }
+    return true;
+}
+
 /* Finish expiry after polling. A notification can run a command that
  * drains storage and removes other pending expiries. */
 static void finishCompletedExpiries(void) {
@@ -498,11 +518,19 @@ static void finishCompletedExpiries(void) {
         listDelNode(ext_storage.completed_expiries, ln);
         serverDb *db = server.db[req->dbid];
         robj *entry = req->request.entry;
-        if (dbFind(db, objectGetKey(entry)) == entry) {
-            robj key;
-            initStaticStringObject(key, objectGetKey(entry));
+        sds name = objectGetKey(entry);
+        if (dbFind(db, name) == entry) {
             enterExecutionUnit(1, 0);
-            if (expireIfNeeded(db, &key, entry, 0) == KEY_DELETED) server.dirty++;
+            if (canFinishExpiryDuringWritePause()) {
+                robj *key = createStringObject(name, sdslen(name));
+                deleteExpiredKeyAndPropagateWithDictIndex(db, key, getKVStoreIndexForKey(name));
+                decrRefCount(key);
+                server.dirty++;
+            } else {
+                robj key;
+                initStaticStringObject(key, name);
+                if (expireIfNeeded(db, &key, entry, 0) == KEY_DELETED) server.dirty++;
+            }
             exitExecutionUnit();
             postExecutionUnitOperations();
         }
@@ -1119,6 +1147,24 @@ static bool canSubmitDelete(void) {
     return ext_storage.stats.num_items_deleting < EXT_STORAGE_POLL_BATCH;
 }
 
+/* An unsubmitted expiry can still be canceled while the old entry is linked.
+ * If the entry is gone, the request owns cleanup of its old flash record. */
+static bool cancelDeferredExpiry(deferredRequest *request) {
+    if (request->kind != REQUEST_EXPIRE) return false;
+    robj *entry = request->entry;
+    sds name = objectGetKey(entry);
+    if (dbFind(server.db[request->dbid], name) != entry) return false;
+    mstime_t expires_at = objectGetExpire(entry);
+    if (!server.lazy_expire_disabled && expires_at != EXPIRY_NONE && mstime() > expires_at &&
+        getExpirationPolicyWithFlags(0) == POLICY_DELETE_EXPIRED) {
+        return false;
+    }
+    serverAssert(hashtableDelete(ext_storage.pending_deletes[request->dbid], name));
+    setStorageState(entry, STORAGE_STATE_ONLY_FLASH);
+    wakeExpiryWaiters(entry);
+    return true;
+}
+
 /* Alternate between queues so waiting reads get slots during a burst of deletes.
  * A pending delete still has to run if the key was recreated. */
 static void retryDeferredRequests(bool deletes_only) {
@@ -1131,7 +1177,7 @@ static void retryDeferredRequests(bool deletes_only) {
         deferredRequest *df = listNodeValue(ln);
         robj *o = df->entry;
         if (is_delete) {
-            if (submitDelete(df->dbid, o, df->kind) == STORAGE_WOULDBLOCK) return;
+            if (!cancelDeferredExpiry(df) && submitDelete(df->dbid, o, df->kind) == STORAGE_WOULDBLOCK) return;
         } else {
             serverDb *db = server.db[df->dbid];
             if (dbFind(db, objectGetKey(o)) != o) {
@@ -1309,7 +1355,8 @@ static bool canAccessCompletedExpiry(client *c) {
     if (c->flag.primary) return !c->flag.multi && isDeleteCommand(c);
     if (mustObeyClient(c)) return false;
     if (isDeleteWithoutValue(c) || canReadExpiredKeyAsMissing(c) || c->cmd->proc == memoryCommand) return true;
-    /* SET's write lookup can finish expiry before adding the replacement. */
+    /* SET can finish expiry through its write lookup on a writable replica
+     * or for local writes in import mode. */
     return c->cmd->proc == setCommand && !c->flag.multi && !server.lazy_expire_disabled &&
            (!server.primary_host || !server.repl_replica_ro) &&
            getExpirationPolicyWithFlags(EXPIRE_FORCE_DELETE_EXPIRED) == POLICY_DELETE_EXPIRED;
@@ -1330,12 +1377,42 @@ static void handleUnavailableCompletedExpiry(client *c) {
     }
 }
 
+/* MOVE and cross-DB COPY validate both entries before lookup in db.c. The
+ * generic fetch path only knows the currently selected DB. */
+static int getCrossDbMoveOrCopyTarget(client *c) {
+    if (c->flag.multi || (c->cmd->proc != moveCommand && c->cmd->proc != copyCommand)) return -1;
+    int count = 0;
+    int *positions = c->cmd->get_dbid_args(c->argv, c->argc, &count);
+    if (positions == NULL) return -1;
+    long long dbid;
+    serverAssert(getLongLongFromObject(c->argv[positions[count - 1]], &dbid) == C_OK);
+    zfree(positions);
+    return dbid != c->db->id ? (int)dbid : -1;
+}
+
 /* Returns true when the command cannot run now.
  * TODO(#45): keys fetched while a MULTI command is queued can be spilled again
  * before EXEC, which has no keys of its own to block on. */
 bool extStorageBlockClientIfRequired(client *c) {
     if (!ext_storage.open) return false;
     if (!doesCommandHaveKeys(c->cmd)) return false;
+    int target_dbid = getCrossDbMoveOrCopyTarget(c);
+    if (target_dbid >= 0) {
+        if (!c->flag.primary) return false;
+        /* A replay refused by the command handler would still advance the
+         * replication offset. Require a full resync before that can happen. */
+        robj *source = dbFind(c->db, objectGetVal(c->argv[1]));
+        if (source == NULL) return false;
+        serverDb *dst = server.db[target_dbid];
+        int target_arg = c->cmd->proc == moveCommand ? 1 : 2;
+        robj *target = dst ? dbFind(dst, objectGetVal(c->argv[target_arg])) : NULL;
+        if (extStorageIsMemoryOnly(source) && (target == NULL || extStorageIsMemoryOnly(target))) return false;
+        serverLog(LL_WARNING, "Cannot apply replicated %s on a tiered key across DBs. A full resync is required.",
+                  c->cmd->fullname);
+        c->flag.dont_cache_primary = 1;
+        freeClientAsync(c);
+        return true;
+    }
 
     /* If any of the keys are spilled for this command, then block the client for tiered storage. */
     getKeysResult result;
@@ -1347,6 +1424,28 @@ bool extStorageBlockClientIfRequired(client *c) {
     int n = 0;
     bool is_delete = isDeleteWithoutValue(c);
     bool unavailable = false;
+    /* Finish completed expiries before collecting waits. Expiry callbacks can
+     * drain storage, so the storage scan below must start after they run. */
+    if (server.execution_nesting == 0 && kvstoreSize(c->db->expires) && !mustObeyClient(c) &&
+        !server.primary_host && !server.import_mode &&
+        !(c->flag.multi && (c->cmd->proc == moveCommand || c->cmd->proc == copyCommand))) {
+        client *current_client = server.current_client;
+        for (int i = 0; i < numkeys; i++) {
+            robj *key = c->argv[result.keys[i].pos];
+            robj *item = dbFind(c->db, objectGetVal(key));
+            if (item == NULL || !extStorageIsFlashDeleteComplete(item)) continue;
+            enterExecutionUnit(1, 0);
+            keyStatus status = expireIfNeeded(c->db, key, item, 0);
+            exitExecutionUnit();
+            if (status != KEY_DELETED) continue;
+            postExecutionUnitOperations();
+            if (current_client && server.current_client == NULL) {
+                if (keys != stackbuf) zfree(keys);
+                getKeysFreeResult(&result);
+                return true;
+            }
+        }
+    }
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));

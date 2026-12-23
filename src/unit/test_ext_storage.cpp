@@ -3254,6 +3254,53 @@ TEST_F(BlockClientTest, TheExpiryHookStartsADeleteOnlyForAKeyOnFlash) {
     EXPECT_EQ(tryExpire(queued), EXT_STORAGE_EXPIRE_NOW);
 }
 
+TEST_F(BlockClientTest, CompletedFlashExpiryUnlinksTheKeyDuringClientWritePause) {
+    robj *entry = addExpiredFlashKey("a");
+    ASSERT_EQ(tryExpire(entry), EXT_STORAGE_EXPIRE_DELETING);
+    client *get = makeClient("get a");
+    ASSERT_TRUE(extStorageBlockClientIfRequired(get));
+
+    startKeyDeletes();
+    server.postponed_clients = listCreate();
+    long long expired_keys = server.stat_expiredkeys;
+    pauseActions(PAUSE_BY_CLIENT_COMMAND, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
+    extStorageBeforeSleep();
+
+    EXPECT_TRUE(isPausedActions(PAUSE_ACTION_CLIENT_WRITE));
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_EQ(dbFindExpires(get->db, (sds)objectGetVal(get->argv[1])), nullptr);
+    EXPECT_EQ(server.stat_expiredkeys, expired_keys + 1);
+    EXPECT_FALSE(isBlocked(get));
+
+    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
+    listRelease(server.postponed_clients);
+    server.postponed_clients = NULL;
+    endKeyDeletes();
+}
+
+TEST_F(BlockClientTest, QueuedFlashExpiryDoesNotStartDuringClientWritePause) {
+    robj *entry = addExpiredFlashKey("a");
+    client *del = makeClient("del a");
+    fillEngineQueue();
+    enterExecutionUnit(0, 0);
+    bool blocked = extStorageBlockExpiredDelete(del);
+    exitExecutionUnit();
+    ASSERT_TRUE(blocked);
+
+    server.postponed_clients = listCreate();
+    pauseActions(PAUSE_BY_CLIENT_COMMAND, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
+    extStorageBeforeSleep();
+
+    EXPECT_FALSE(isBlocked(del));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 0u);
+
+    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
+    listRelease(server.postponed_clients);
+    server.postponed_clients = NULL;
+}
+
 TEST_F(BlockClientTest, CompletedFlashExpiryKeepsReplicaMetadataUntilTheUpstreamDelete) {
     robj *a = addExpiredFlashKey("a");
     robj *b = addExpiredFlashKey("b");
